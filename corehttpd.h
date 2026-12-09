@@ -20,6 +20,11 @@ void  arena_reset(Arena *);
 /* ---------- config ---------- */
 typedef struct Acl { uint32_t net, mask; } Acl;   /* host byte order */
 
+/* Resource limits for a CGI program (setrlimit); -1 = not set.  Core
+ * dumps are always off. */
+enum { LIM_CPU, LIM_MEM, LIM_NPROC, LIM_NOFILE, LIM_FSIZE, CGI_NLIMITS };
+typedef struct CgiLimits { long v[CGI_NLIMITS]; } CgiLimits;
+
 /* Per-directory CGI program entry.  Lives inside DirCfg and applies only
  * to its own directory: it is not inherited by subdirectories. */
 typedef struct CgiProgram {
@@ -30,6 +35,7 @@ typedef struct CgiProgram {
                            the effective dir, or NULL to exec the matched
                            file itself. */
     const char *user;   /* optional; NULL => cfg->cgi_user */
+    CgiLimits   limits; /* the entry's "limits", else cfg->cgi_limits */
 } CgiProgram;
 
 typedef struct DirCfg {
@@ -77,6 +83,7 @@ typedef struct Config {
     size_t      arena_size;
     int         def_header_timeout, def_body_timeout, def_keepalive;
     int         def_cgi_timeout;
+    CgiLimits   cgi_limits;              /* default for every CGI entry */
     SiteCfg   **sites; int n_sites;
 } Config;
 
@@ -201,6 +208,10 @@ typedef struct {
      * then (TLS) pipelined requests */
     char        *pre; size_t pre_len;
     int          body_done;   /* body read or skipped: stream is in sync */
+    /* the header fields as "name\0value\0" pairs, for a CGI program's
+     * environment; credentials (Authorization, Proxy-Authorization) are
+     * left out */
+    char        *fields; size_t fields_len;
 } HttpRequest;
 
 /* unified I/O endpoint: plain fd or a TLS connection */

@@ -253,7 +253,7 @@ static const char *const TOP_KEYS[] = {
     "httpd_user", "cgi_user", "cert_file", "key_file", "letsencrypt_root",
     "acme_account_key", "acme_url",            /* read by corehttpd-acme */
     "access_log", "access_log_owner", "access_log_mode", "arena_size",
-    "defaults", "sites", NULL };
+    "defaults", "cgi_limits", "sites", NULL };
 static const char *const TIMEOUT_KEYS[] = {
     "header_timeout", "body_timeout", "keepalive_timeout", "cgi_timeout",
     NULL };
@@ -266,7 +266,23 @@ static const char *const SITE_KEYS[] = {          /* DIR_KEYS + TLS */
     "body_timeout", "keepalive_timeout", "cgi_timeout", "cgi", "subdirs",
     "cert_file", "key_file", NULL };
 static const char *const AUTH_KEYS[] = { "user", "pass", NULL };
-static const char *const CGI_KEYS[] = { "name", "path", "user", NULL };
+static const char *const CGI_KEYS[] = { "name", "path", "user", "limits",
+                                        NULL };
+static const char *const CGI_STRS[] = { "name", "path", "user", NULL };
+
+/* "cgi_limits" (top level) and a cgi entry's "limits", in CgiLimits
+ * order (LIM_*) */
+static const char *const LIMIT_KEYS[] = {
+    "cpu_seconds", "memory_mb", "processes", "open_files", "file_size_mb",
+    NULL };
+static const struct { long min, max; const char *what; } LIMIT_RANGE[] = {
+    { 1, 86400,   "a number of CPU seconds from 1 to 86400" },
+    { 1, 1048576, "a number of megabytes from 1 to 1048576" },
+    { 1, 65536,   "a number of processes from 1 to 65536" },
+    { 4, 65536,   "a number of open files from 4 to 65536" },
+    { 1, 1048576, "a number of megabytes from 1 to 1048576" },
+};
+
 
 #define ARENA_MIN (1u << 20)
 #define ARENA_MAX (1u << 30)
@@ -323,6 +339,41 @@ static int check_mode(json_t *o, const char *k, const char *where) {
     return cfg_bad(where, k, "must be an octal file mode such as \"0640\"");
 }
 
+/* o's "cgi_limits"/"limits" object, if present */
+static int check_limits(json_t *o, const char *key, const char *where) {
+    json_t *l = json_object_get(o, key);
+    if (!l) return 0;
+    if (!json_is_object(l))
+        return cfg_bad(where, key, "must be an object such as "
+                       "{ \"cpu_seconds\": 10, \"memory_mb\": 256 }");
+    char w[600];
+    snprintf(w, sizeof w, "%s %s", where, key);
+    if (check_keys(l, LIMIT_KEYS, w) < 0) return -1;
+    for (int i = 0; i < CGI_NLIMITS; i++) {
+        json_t *v = json_object_get(l, LIMIT_KEYS[i]);
+        if (v && (!json_is_integer(v) ||
+                  json_integer_value(v) < LIMIT_RANGE[i].min ||
+                  json_integer_value(v) > LIMIT_RANGE[i].max)) {
+            char what[96];
+            snprintf(what, sizeof what, "must be %s", LIMIT_RANGE[i].what);
+            return cfg_bad(w, LIMIT_KEYS[i], what);
+        }
+    }
+    return 0;
+}
+
+/* the limits in o's "cgi_limits"/"limits" (validated), over base */
+static CgiLimits j_limits(json_t *o, const char *key, const CgiLimits *base) {
+    CgiLimits r;
+    for (int i = 0; i < CGI_NLIMITS; i++) r.v[i] = base ? base->v[i] : -1;
+    json_t *l = json_object_get(o, key);
+    for (int i = 0; l && i < CGI_NLIMITS; i++) {
+        json_t *v = json_object_get(l, LIMIT_KEYS[i]);
+        if (json_is_integer(v)) r.v[i] = (long)json_integer_value(v);
+    }
+    return r;
+}
+
 static int check_dir(json_t *j, int is_site, const char *where) {
     static const char *const strs[] = { "name", "documentroot", "cert_file",
                                         "key_file", NULL };
@@ -361,7 +412,8 @@ static int check_dir(json_t *j, int is_site, const char *where) {
                 fprintf(stderr, "config: %s: must be an object\n", w);
                 return -1;
             }
-            if (check_keys(e, CGI_KEYS, w) < 0 || check_strs(e, CGI_KEYS, w) < 0)
+            if (check_keys(e, CGI_KEYS, w) < 0 || check_strs(e, CGI_STRS, w) < 0 ||
+                check_limits(e, "limits", w) < 0)
                 return -1;
         }
     }
@@ -393,7 +445,8 @@ static int config_validate(json_t *root) {
     }
     if (check_keys(root, TOP_KEYS, "top level") < 0 ||
         check_strs(root, strs, "top level") < 0 ||
-        check_mode(root, "access_log_mode", "top level") < 0)
+        check_mode(root, "access_log_mode", "top level") < 0 ||
+        check_limits(root, "cgi_limits", "top level") < 0)
         return -1;
     json_t *v = json_object_get(root, "arena_size");
     if (v && (!json_is_integer(v) || json_integer_value(v) < ARENA_MIN ||
@@ -579,6 +632,7 @@ static DirCfg *parse_dir(Arena *a, json_t *j, DirCfg *parent,
             const char *pp = j_str(e, "path");
             const char *uu = j_str(e, "user");
             if (!cgi_user_ok(uu ? uu : cfg->cgi_user, cfg)) return NULL;
+            slot->limits = j_limits(e, "limits", &cfg->cgi_limits);
             slot->name = arena_strdup(a, name);
             slot->path = pp ? arena_strdup(a, pp) : NULL;
             slot->user = uu ? arena_strdup(a, uu) : NULL;
@@ -742,6 +796,7 @@ Config *config_load(Arena *a, const char *path) {
     c->def_body_timeout   = j_timeout(defs, "body_timeout",   30);
     c->def_keepalive      = j_timeout(defs, "keepalive_timeout", 60);
     c->def_cgi_timeout    = j_timeout(defs, "cgi_timeout", 30);
+    c->cgi_limits         = j_limits(root, "cgi_limits", NULL);
 
     /* sites */
     json_t *sites = json_object_get(root, "sites");
@@ -1291,8 +1346,12 @@ int http_read_request(Arena *a, Conn *c, HttpRequest *r, int hdr_timeout) {
     if (q) { *q = 0; r->query = q + 1; }
     r->keep_alive = 1;
 
-    /* headers */
-    int have_cl = 0;
+    /* headers.  Each field is also copied to r->fields for a CGI
+     * program's environment (every field line is longer than its copy,
+     * so hlen bytes are enough). */
+    int have_cl = 0, have_ct = 0;
+    r->fields = arena_alloc(a, hlen + 1);
+    if (!r->fields) return -1;
     char *cur = nl + 2;
     while (*cur) {
         char *eol = strstr(cur, "\r\n");
@@ -1320,6 +1379,16 @@ int http_read_request(Arena *a, Conn *c, HttpRequest *r, int hdr_timeout) {
             return 501;                    /* chunked bodies: not supported */
         } else if (!strcasecmp(cur, "Connection")) {
             if (has_token(v, "close")) r->keep_alive = 0;
+        } else if (!strcasecmp(cur, "Content-Type")) {
+            if (have_ct) return 400;          /* would be ambiguous */
+            have_ct = 1;
+        }
+        if (strcasecmp(cur, "Authorization") &&
+            strcasecmp(cur, "Proxy-Authorization")) {
+            size_t nl2 = strlen(cur) + 1, vl = strlen(v) + 1;
+            memcpy(r->fields + r->fields_len, cur, nl2);
+            memcpy(r->fields + r->fields_len + nl2, v, vl);
+            r->fields_len += nl2 + vl;
         }
         cur = eol + 2;
     }
@@ -1464,34 +1533,42 @@ static void send_error_close(Conn *c, HttpRequest *req, int code,
 /* =====================================================================
  * CGI wire protocol (httpd <-> cgi broker)
  *
- * The httpd sends only the request (method, site, URL, query, body);
- * the broker resolves the program and user from its own copy of the
- * configuration.  The response comes back as frames: uint32 length +
- * data, a zero length ends it.
+ * The httpd sends only the request (method, site, URL, query, header
+ * fields, client address, body); the broker resolves the program and
+ * user from its own copy of the configuration and builds the program's
+ * environment itself.  The response comes back as frames: uint32
+ * length + data, a zero length ends it.
  * ===================================================================== */
 #define CGI_MAX_BODY  (16u << 20)
 #define CGI_MAX_FIELD MAX_HEADER_BYTES
 
 struct CgiReq {
-    uint32_t method_len, host_len, path_len, query_len, body_len;
+    uint32_t method_len, host_len, path_len, query_len, fields_len, body_len;
+    uint32_t remote_ip;        /* IPv4, network byte order */
+    uint16_t remote_port;      /* host byte order */
+    uint16_t https;            /* the request came over TLS */
 };
 
-static int cgi_send_request(int fd, const char *method, const char *host,
-                            const char *path, const char *query,
-                            const void *body, size_t body_len) {
+static int cgi_send_request(int fd, const HttpRequest *r, const char *host,
+                            const struct sockaddr_in *peer, int https) {
     struct CgiReq h = {
-        .method_len = (uint32_t)strlen(method),
-        .host_len   = (uint32_t)strlen(host),
-        .path_len   = (uint32_t)strlen(path),
-        .query_len  = query ? (uint32_t)strlen(query) : 0,
-        .body_len   = (uint32_t)body_len,
+        .method_len  = (uint32_t)strlen(r->method),
+        .host_len    = (uint32_t)strlen(host),
+        .path_len    = (uint32_t)strlen(r->path),
+        .query_len   = r->query ? (uint32_t)strlen(r->query) : 0,
+        .fields_len  = (uint32_t)r->fields_len,
+        .body_len    = (uint32_t)r->body_len,
+        .remote_ip   = peer->sin_addr.s_addr,
+        .remote_port = ntohs(peer->sin_port),
+        .https       = https ? 1 : 0,
     };
     if (send_fd_all(fd, &h, sizeof h) < 0 ||
-        send_fd_all(fd, method, h.method_len) < 0 ||
+        send_fd_all(fd, r->method, h.method_len) < 0 ||
         send_fd_all(fd, host, h.host_len) < 0 ||
-        send_fd_all(fd, path, h.path_len) < 0 ||
-        (h.query_len && send_fd_all(fd, query, h.query_len) < 0) ||
-        (body_len && send_fd_all(fd, body, body_len) < 0))
+        send_fd_all(fd, r->path, h.path_len) < 0 ||
+        (h.query_len && send_fd_all(fd, r->query, h.query_len) < 0) ||
+        (h.fields_len && send_fd_all(fd, r->fields, h.fields_len) < 0) ||
+        (h.body_len && send_fd_all(fd, r->body, h.body_len) < 0))
         return -1;
     return 0;
 }
@@ -2174,9 +2251,8 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
                     status = br;
                 } else if (ctx->cgi_fd < 0) {
                     status = 502;
-                } else if (cgi_send_request(ctx->cgi_fd, req.method,
-                                            site->name, req.path, req.query,
-                                            req.body, req.body_len) < 0) {
+                } else if (cgi_send_request(ctx->cgi_fd, &req, site->name,
+                                            &peer, is_tls) < 0) {
                     log_err("cgi: cannot reach the CGI broker; CGI disabled");
                     close(ctx->cgi_fd);
                     ctx->cgi_fd = -1;
@@ -2346,6 +2422,10 @@ typedef struct {
     int timeout;
     const char *path_info;     /* points into the path scratch copy */
     size_t script_name_len;
+    const char *server_name;   /* the site's configured name */
+    const char *auth_user;     /* REMOTE_USER: the directory requires Basic
+                                  auth (which the httpd has checked) */
+    CgiLimits limits;
 } CgiJob;
 
 static int cgi_resolve(Config *cfg, const char *host, char *path, CgiJob *j) {
@@ -2381,13 +2461,135 @@ static int cgi_resolve(Config *cfg, const char *host, char *path, CgiJob *j) {
     j->timeout = eff->cgi_timeout;
     j->path_info = path_info;
     j->script_name_len = (size_t)(path_info - path);
+    j->server_name = site->name;
+    j->auth_user = eff->auth_required ? eff->auth_user : NULL;
+    j->limits = cp->limits;
     return 0;
 }
 
+/* ---- the program's environment (RFC 3875 meta-variables) ----
+ * Built by the broker from what it resolved itself and from the request
+ * data, which it checks: the httpd is not trusted with the environment
+ * of a program that runs as another user. */
+
+/* the variable a header field becomes ("Content-Type" -> CONTENT_TYPE,
+ * "X-Foo" -> HTTP_X_FOO), malloc'd; NULL for a field that is not passed
+ * on: credentials, Content-Length (CONTENT_LENGTH is the body's real
+ * length), "Proxy" (HTTP_PROXY sets the proxy of many HTTP libraries:
+ * "httpoxy"), and names with characters other than letters, digits and
+ * '-' ("X_Foo" would otherwise pose as "X-Foo") */
+static char *cgi_field_var(const char *name) {
+    size_t n = strlen(name);
+    if (n == 0 || strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                               "abcdefghijklmnopqrstuvwxyz0123456789-") != n)
+        return NULL;
+    if (!strcasecmp(name, "Authorization") ||
+        !strcasecmp(name, "Proxy-Authorization") ||
+        !strcasecmp(name, "Proxy") || !strcasecmp(name, "Content-Length"))
+        return NULL;
+    char *k = malloc(5 + n + 1);
+    if (!k) { log_err("cgi: out of memory"); exit(1); }
+    if (!strcasecmp(name, "Content-Type")) {
+        strcpy(k, "CONTENT_TYPE");
+        return k;
+    }
+    memcpy(k, "HTTP_", 5);
+    for (size_t i = 0; i < n; i++) {
+        char ch = name[i];
+        k[5 + i] = ch == '-' ? '_' : (ch >= 'a' && ch <= 'z') ? ch - 32 : ch;
+    }
+    k[5 + n] = 0;
+    return k;
+}
+
+/* Add the header fields ("name\0value\0" pairs) to env.  A repeated
+ * field becomes one variable, its values joined with ", " ("; " for
+ * Cookie).  Returns -1 for malformed data. */
+static int cgi_env_fields(char **env, int *ne, const char *f, size_t n) {
+    const char *end = f + n;
+    while (f < end) {
+        const char *name = f;
+        const char *val = name + strlen(name) + 1;
+        if (val >= end) return -1;
+        f = val + strlen(val) + 1;
+        for (const unsigned char *p = (const unsigned char *)val; *p; p++)
+            if ((*p < 0x20 && *p != '\t') || *p == 0x7f) return -1;
+        char *key = cgi_field_var(name);
+        if (!key) continue;
+        size_t kl = strlen(key);
+        int i;
+        for (i = 0; i < *ne; i++)
+            if (!strncmp(env[i], key, kl) && env[i][kl] == '=') break;
+        if (i == *ne) {
+            env[(*ne)++] = env_str(key, val);
+        } else {
+            if (!strcmp(key, "CONTENT_TYPE")) { free(key); return -1; }
+            const char *sep = strcmp(key, "HTTP_COOKIE") ? ", " : "; ";
+            size_t ol = strlen(env[i]), vl = strlen(val);
+            char *m = malloc(ol + 2 + vl + 1);
+            if (!m) { log_err("cgi: out of memory"); exit(1); }
+            memcpy(m, env[i], ol);
+            memcpy(m + ol, sep, 2);
+            memcpy(m + ol + 2, val, vl + 1);
+            explicit_bzero(env[i], ol);
+            free(env[i]);
+            env[i] = m;
+        }
+        free(key);
+    }
+    return 0;
+}
+
+/* setrlimit() for CgiLimits entry i; never raises the current hard limit */
+static int cgi_set_limit(int i, long v) {
+    static const int res[CGI_NLIMITS] = {
+        RLIMIT_CPU, RLIMIT_AS, RLIMIT_NPROC, RLIMIT_NOFILE, RLIMIT_FSIZE };
+    rlim_t want = (rlim_t)v;
+    if (i == LIM_MEM || i == LIM_FSIZE) want <<= 20;
+    struct rlimit rl;
+    if (getrlimit(res[i], &rl) < 0) return -1;
+    /* CPU: SIGXCPU at the limit, SIGKILL a second later */
+    rlim_t hard = want + (i == LIM_CPU);
+    if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < hard) hard = rl.rlim_max;
+    rl.rlim_max = hard;
+    rl.rlim_cur = want < hard ? want : hard;
+    return setrlimit(res[i], &rl);
+}
+
+/* a descriptor that becomes readable when the program exits (Linux 5.3+),
+ * or -1 */
+static int cgi_pidfd(pid_t pid) {
+#ifdef SYS_pidfd_open
+    return (int)syscall(SYS_pidfd_open, pid, 0);
+#else
+    (void)pid;
+    return -1;
+#endif
+}
+
 static void kill_cgi(pid_t pid) {
-    if (pid <= 0) return;      /* never kill(-0) / kill(-1) */
+    if (pid <= 1) return;      /* never kill(-0) / kill(-1) */
     kill(-pid, SIGKILL);       /* the program's process group */
     kill(pid, SIGKILL);
+}
+
+/* If the program has exited, kill whatever it left running in its
+ * process group (background jobs), then reap it.  The group is signalled
+ * while the program is still a zombie, so its pid -- the group's id --
+ * cannot have been reused.  Returns 1 when reaped, 0 while it runs, -1
+ * when it is not a child (already reaped). */
+static int cgi_reap(pid_t pid) {
+    siginfo_t si;
+    for (;;) {
+        memset(&si, 0, sizeof si);
+        if (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT) == 0)
+            break;
+        if (errno != EINTR) return -1;
+    }
+    if (si.si_pid != pid) return 0;
+    if (pid > 1) kill(-pid, SIGKILL);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    return 1;
 }
 
 /* close every descriptor from lowfd up: close_range() where the kernel
@@ -2518,8 +2720,7 @@ static int64_t stragglers_service(void) {
     int64_t now = mono_ms(), next = 0;
     if (g_strag_next && now < g_strag_next) return g_strag_next;
     for (int i = 0; i < g_nstrag; ) {
-        pid_t w = waitpid(g_strag[i].pid, NULL, WNOHANG);
-        if (w == g_strag[i].pid || (w < 0 && errno == ECHILD)) {
+        if (cgi_reap(g_strag[i].pid) != 0) {
             straggler_drop(i);
             continue;
         }
@@ -2548,13 +2749,22 @@ static int64_t stragglers_service(void) {
 /* idle time (no program of the current request exists): reap every
  * exited child, including any that is not in the table */
 static void stragglers_sweep(void) {
-    pid_t w;
-    while ((w = waitpid(-1, NULL, WNOHANG)) > 0)
+    for (;;) {
+        siginfo_t si;
+        memset(&si, 0, sizeof si);
+        if (waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        pid_t w = si.si_pid;
+        if (w <= 0) return;
+        cgi_reap(w);
         for (int i = 0; i < g_nstrag; i++)
             if (g_strag[i].pid == w) {
                 straggler_drop(i);
                 break;
             }
+    }
 }
 
 /* Handle one request from the httpd.  Returns -1 only when the channel
@@ -2565,15 +2775,18 @@ static int cgi_run_one(Config *cfg, int cgi_fd) {
     if (read_all(cgi_fd, &h, sizeof(h)) < 0) return -1;
     if (h.method_len < 1 || h.method_len > 16 || h.host_len > 255 ||
         h.path_len < 1 || h.path_len > CGI_MAX_FIELD ||
-        h.query_len > CGI_MAX_FIELD || h.body_len > CGI_MAX_BODY)
+        h.query_len > CGI_MAX_FIELD || h.fields_len > CGI_MAX_FIELD ||
+        h.body_len > CGI_MAX_BODY || h.https > 1)
         return -1;
 
     static char method[17], host[256], path[CGI_MAX_FIELD + 1],
-                scratch[CGI_MAX_FIELD + 1], query[CGI_MAX_FIELD + 1];
+                scratch[CGI_MAX_FIELD + 1], query[CGI_MAX_FIELD + 1],
+                fields[CGI_MAX_FIELD + 1];
     if (read_all(cgi_fd, method, h.method_len) < 0 ||
         read_all(cgi_fd, host, h.host_len) < 0 ||
         read_all(cgi_fd, path, h.path_len) < 0 ||
-        (h.query_len && read_all(cgi_fd, query, h.query_len) < 0))
+        (h.query_len && read_all(cgi_fd, query, h.query_len) < 0) ||
+        (h.fields_len && read_all(cgi_fd, fields, h.fields_len) < 0))
         return -1;
     method[h.method_len] = 0;
     host[h.host_len] = 0;
@@ -2600,7 +2813,16 @@ static int cgi_run_one(Config *cfg, int cgi_fd) {
                 "the httpd's own account)", j.prog, j.user);
         ok = 0;
     }
+    /* header fields: "name\0value\0" pairs */
+    size_t nfields = 0;
+    for (uint32_t i = 0; i < h.fields_len; i++) nfields += !fields[i];
+    if (ok && h.fields_len && (fields[h.fields_len - 1] || nfields % 2)) {
+        log_err("cgi: malformed header fields from the httpd for %s",
+                j.prog);
+        ok = 0;
+    }
     if (!ok) {
+        explicit_bzero(fields, h.fields_len);
         free(body);
         return cgi_frame(cgi_fd, NULL, 0);
     }
@@ -2608,33 +2830,63 @@ static int cgi_run_one(Config *cfg, int cgi_fd) {
     gid_t gid = pw->pw_gid;
 
     /* environment (built here, not by the httpd) */
-    char script_name[CGI_MAX_FIELD + 1], clen[32];
+    char script_name[CGI_MAX_FIELD + 1], clen[32], raddr[INET_ADDRSTRLEN],
+         rport[8];
     memcpy(script_name, scratch, j.script_name_len);
     script_name[j.script_name_len] = 0;
     snprintf(clen, sizeof clen, "%u", h.body_len);
+    struct in_addr ra = { .s_addr = h.remote_ip };
+    inet_ntop(AF_INET, &ra, raddr, sizeof raddr);
+    snprintf(rport, sizeof rport, "%u", (unsigned)h.remote_port);
     char *req_uri = malloc(h.path_len + 1 + h.query_len + 1);
     if (!req_uri) { log_err("cgi: out of memory"); exit(1); }
     snprintf(req_uri, h.path_len + 1 + h.query_len + 1, "%s%s%s",
              path, h.query_len ? "?" : "", query);
-    char *env[16];
+    char **env = calloc(32 + nfields / 2, sizeof *env);
+    if (!env) { log_err("cgi: out of memory"); exit(1); }
     int ne = 0;
     env[ne++] = env_str("GATEWAY_INTERFACE", "CGI/1.1");
     env[ne++] = env_str("SERVER_PROTOCOL", "HTTP/1.1");
+    env[ne++] = env_str("SERVER_SOFTWARE", "corehttpd");
+    env[ne++] = env_str("SERVER_NAME", j.server_name);
+    env[ne++] = env_str("SERVER_PORT", h.https ? "443" : "80");
+    env[ne++] = env_str("REQUEST_SCHEME", h.https ? "https" : "http");
+    if (h.https) env[ne++] = env_str("HTTPS", "on");
+    env[ne++] = env_str("REMOTE_ADDR", raddr);
+    env[ne++] = env_str("REMOTE_PORT", rport);
+    if (j.auth_user) {
+        env[ne++] = env_str("AUTH_TYPE", "Basic");
+        env[ne++] = env_str("REMOTE_USER", j.auth_user);
+    }
     env[ne++] = env_str("REQUEST_METHOD", method);
     env[ne++] = env_str("REQUEST_URI", req_uri);
     env[ne++] = env_str("QUERY_STRING", query);
-    env[ne++] = env_str("CONTENT_TYPE", "application/octet-stream");
     env[ne++] = env_str("CONTENT_LENGTH", clen);
     env[ne++] = env_str("SCRIPT_NAME", script_name);
     env[ne++] = env_str("SCRIPT_FILENAME", j.prog);
     env[ne++] = env_str("DOCUMENT_ROOT", j.fs);
     if (*j.path_info) env[ne++] = env_str("PATH_INFO", j.path_info);
-    env[ne] = NULL;
+    env[ne++] = env_str("PATH", "/usr/local/bin:/usr/bin:/bin");
     free(req_uri);
+    /* CONTENT_TYPE (when the request has one) and HTTP_* */
+    int fields_bad = cgi_env_fields(env, &ne, fields, h.fields_len) < 0;
+    env[ne] = NULL;
+    explicit_bzero(fields, h.fields_len);
 
-    int ret = 0, ended = 0;
+    /* the program starts in its own directory */
+    char dir[sizeof j.prog];
+    snprintf(dir, sizeof dir, "%s", j.prog);    /* always has a '/' */
+    char *slash = strrchr(dir, '/');
+    if (slash == dir) dir[1] = 0;               /* "/prog" -> "/" */
+    else if (slash) *slash = 0;
+
+    int ret = 0, ended = 0, pidfd = -1;
     int inp[2] = { -1, -1 }, outp[2] = { -1, -1 }, errp[2] = { -1, -1 };
     CgiStderr es = { .prog = j.prog };
+    if (fields_bad) {
+        log_err("cgi: malformed header fields from the httpd for %s", j.prog);
+        goto done;
+    }
     if (pipe2(inp, O_CLOEXEC) < 0 || pipe2(outp, O_CLOEXEC) < 0 ||
         pipe2(errp, O_CLOEXEC) < 0) {
         log_err("cgi: pipe for %s: %s", j.prog, strerror(errno));
@@ -2647,6 +2899,23 @@ static int cgi_run_one(Config *cfg, int cgi_fd) {
     }
     if (pid == 0) {
         setpgid(0, 0);
+        /* Resource limits.  Core dumps are always off: a dump holds
+         * request data and lands in the working directory, which is in
+         * the docroot.  The configured limits are set before the user
+         * switch, so that "processes" also counts this program (execve
+         * fails when its account is at the limit), except open_files
+         * (below). */
+        struct rlimit nocore = { 0, 0 };
+        int lim_ok = setrlimit(RLIMIT_CORE, &nocore) == 0;
+        for (int i = 0; i < CGI_NLIMITS; i++)
+            if (i != LIM_NOFILE && j.limits.v[i] > 0 &&
+                cgi_set_limit(i, j.limits.v[i]) < 0)
+                lim_ok = 0;
+        if (!lim_ok) {
+            log_err("cgi: cannot set resource limits for %s: %s", j.prog,
+                    strerror(errno));
+            _exit(126);
+        }
         if (setgroups(0, NULL) < 0 || setgid(gid) < 0 || setuid(uid) < 0 ||
             getuid() != uid || geteuid() != uid || getgid() != gid) {
             log_err("cgi: cannot switch to user '%s' for %s: %s",
@@ -2661,16 +2930,31 @@ static int cgi_run_one(Config *cfg, int cgi_fd) {
         dup2(outp[1], 1);
         dup2(errp[1], 2);
         close_fds_from(3);
+        /* after close_fds_from(): its fallback stops at this limit */
+        if (j.limits.v[LIM_NOFILE] > 0 &&
+            cgi_set_limit(LIM_NOFILE, j.limits.v[LIM_NOFILE]) < 0) {
+            dprintf(2, "cannot set the open_files limit: %s\n",
+                    strerror(errno));
+            _exit(126);
+        }
         signal(SIGPIPE, SIG_DFL);           /* SIG_IGN would survive exec */
         signal(SIGHUP, SIG_DFL);
         signal(SIGTERM, SIG_DFL);
         signal(SIGINT, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
+        /* not the broker's directory (with -d "/", otherwise wherever
+         * the admin started the server) */
+        if (chdir(dir) < 0) {
+            dprintf(2, "cannot change to directory %s: %s\n", dir,
+                    strerror(errno));
+            _exit(127);
+        }
         execve(j.prog, (char *const[]){ j.prog, NULL }, env);
         dprintf(2, "cannot execute: %s\n", strerror(errno));
         _exit(127);
     }
     setpgid(pid, pid);
+    pidfd = cgi_pidfd(pid);
     close(inp[0]); inp[0] = -1;
     close(outp[1]); outp[1] = -1;
     close(errp[1]); errp[1] = -1;
@@ -2693,15 +2977,26 @@ static int cgi_run_one(Config *cfg, int cgi_fd) {
         /* earlier programs that are still around keep their deadlines */
         int64_t wake = stragglers_service();
         if (wake && wake - now < rem) rem = wake > now ? wake - now : 0;
-        struct pollfd p[3] = {
+        struct pollfd p[4] = {
             { outp[0], POLLIN, 0 },
             { inp[1], POLLOUT, 0 },          /* ignored once closed (-1) */
             { errp[0], POLLIN, 0 },          /* ignored once closed (-1) */
+            { pidfd, POLLIN, 0 },            /* ignored once closed (-1) */
         };
-        int r = poll(p, 3, (int)rem);
+        int r = poll(p, 4, (int)rem);
         if (g_cgi_stop) { ret = -1; break; }    /* shutdown: kill it */
         if (r < 0) { if (errno == EINTR) continue; break; }
         if (r == 0) continue;
+        if (pidfd >= 0 && p[3].revents) {
+            /* The program exited: kill what it left in its process group
+             * (background jobs) now, so that one still holding stdout
+             * cannot keep the response open.  Not reaped yet, so the
+             * group id cannot have been reused.  Output it wrote before
+             * is still in the pipe. */
+            if (p[3].revents & POLLIN) kill(-pid, SIGKILL);
+            close(pidfd);
+            pidfd = -1;
+        }
         if (errp[0] >= 0 && (p[2].revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t k = read(errp[0], buf, sizeof buf);
             if (k > 0) cgi_stderr_feed(&es, buf, (size_t)k);
@@ -2747,23 +3042,25 @@ static int cgi_run_one(Config *cfg, int cgi_fd) {
 
     /* Do not wait for the program here: the next request must not queue
      * behind it.  If it has not exited yet it becomes a straggler and is
-     * killed at its deadline (or reaped after the kill above). */
-    {
-        pid_t wp;
-        do wp = waitpid(pid, NULL, WNOHANG); while (wp < 0 && errno == EINTR);
-        if (wp == 0)
-            straggler_add(pid, killed ? mono_ms() + 1000 : deadline, killed,
-                          j.prog);
-    }
+     * killed at its deadline (or reaped after the kill above).  When it
+     * has, cgi_reap() also kills what it left running. */
+    if (cgi_reap(pid) == 0)
+        straggler_add(pid, killed ? mono_ms() + 1000 : deadline, killed,
+                      j.prog);
 
 done:
+    if (pidfd >= 0) close(pidfd);
     if (inp[0] >= 0) close(inp[0]);
     if (inp[1] >= 0) close(inp[1]);
     if (outp[0] >= 0) close(outp[0]);
     if (outp[1] >= 0) close(outp[1]);
     if (errp[0] >= 0) close(errp[0]);
     if (errp[1] >= 0) close(errp[1]);
-    for (int i = 0; i < ne; i++) free(env[i]);
+    for (int i = 0; i < ne; i++) {     /* cookies and the like */
+        explicit_bzero(env[i], strlen(env[i]));
+        free(env[i]);
+    }
+    free(env);
     free(body);
     if (ret == 0 && !ended && cgi_frame(cgi_fd, NULL, 0) < 0) ret = -1;
     return ret;

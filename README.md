@@ -178,7 +178,8 @@ restriction. Startup is refused, with a message naming the place, for:
 - an unknown key (`"ip_alow"`, `"Auth"`);
 - a value of the wrong type (a `"subdirs"` object instead of an array,
   `"deny": "true"`);
-- a number out of range (timeouts 1–86400 s, `arena_size` 1 MiB–1 GiB);
+- a number out of range (timeouts 1–86400 s, `arena_size` 1 MiB–1 GiB,
+  the CGI limits);
 - a key given twice in one object;
 - a missing or empty `sites` list.
 
@@ -230,6 +231,10 @@ A full example:
     "cgi_timeout": 30         // a CGI program's total run time
   },
 
+  // Resource limits for every CGI program (optional; a cgi entry's own
+  // "limits" override them key by key).  See "CGI".
+  "cgi_limits": { "cpu_seconds": 20, "memory_mb": 512, "processes": 50 },
+
   // Virtual hosts, matched against the HTTP Host header (and, for TLS
   // certificate selection, against the SNI server name).
   // The first site is the fallback for unknown hosts.
@@ -277,7 +282,8 @@ A full example:
           "auth": { "user": "admin", "pass": "hunter2" },
           "ip_allow": ["192.168.1.0/24"],   // narrows the site's list
           "cgi": [
-            { "name": "backup.cgi", "user": "backup" }
+            { "name": "backup.cgi", "user": "backup",
+              "limits": { "cpu_seconds": 300, "memory_mb": 2048 } }
           ]
         }
       ]
@@ -302,6 +308,7 @@ A full example:
 | `access_log_mode`  | mode of the access log file (octal string)         | `0640`                |
 | `arena_size`       | request arena size (bytes, 1 MiB to 1 GiB)         | 32 MB                 |
 | `defaults`         | global timeouts (see below)                        | 10 / 30 / 60 seconds  |
+| `cgi_limits`       | resource limits for CGI programs (see "CGI")       | none                  |
 | `sites`            | array of virtual hosts                             | —                     |
 
 ### Sites and directories
@@ -417,16 +424,42 @@ A CGI program is activated by listing it in `cgi`:
   "name": "gen.cgi",        // URL path component(s), e.g. "sub/gen.cgi"
   "path": "/opt/bin/gen",   // optional: absolute, or relative to the dir;
                             // omit to execute the matched file itself
-  "user": "www-data"        // optional: user to run as (default: cgi_user)
+  "user": "www-data",       // optional: user to run as (default: cgi_user)
+  "limits": { "cpu_seconds": 10 }   // optional: overrides cgi_limits
 }
 ```
 
 The longest matching name wins, so `"gen.cgi/x/y"` runs `gen.cgi` with
-`PATH_INFO=/x/y`. The CGI receives the standard environment variables
-(`REQUEST_METHOD`, `REQUEST_URI`, `QUERY_STRING`, `CONTENT_TYPE`,
-`CONTENT_LENGTH`, `SCRIPT_NAME`, `SCRIPT_FILENAME`, `DOCUMENT_ROOT`,
-`PATH_INFO`, …) and its stdin is the request body (at most 16 MB;
-larger bodies get `413`).
+`PATH_INFO=/x/y`. The program's stdin is the request body (at most
+16 MB; larger bodies get `413`). It starts in the directory that holds
+the program file, with this environment (RFC 3875):
+
+| Variable | Value |
+|----------|-------|
+| `REQUEST_METHOD`, `REQUEST_URI`, `QUERY_STRING` | from the request line |
+| `SCRIPT_NAME`, `PATH_INFO`, `SCRIPT_FILENAME`, `DOCUMENT_ROOT` | the matched name, the rest of the path, the program file, the effective directory |
+| `CONTENT_LENGTH` | the body's length (`0` without a body) |
+| `CONTENT_TYPE` | the request's `Content-Type`, if it has one |
+| `HTTP_*` | the other request header fields, see below |
+| `REMOTE_ADDR`, `REMOTE_PORT` | the client's address and port |
+| `AUTH_TYPE`, `REMOTE_USER` | `Basic` and the user, when the directory requires authentication |
+| `SERVER_NAME`, `SERVER_PORT` | the site's configured `name`, `443` |
+| `HTTPS`, `REQUEST_SCHEME` | `on`, `https` |
+| `SERVER_SOFTWARE`, `SERVER_PROTOCOL`, `GATEWAY_INTERFACE` | `corehttpd`, `HTTP/1.1`, `CGI/1.1` |
+| `PATH` | `/usr/local/bin:/usr/bin:/bin` |
+
+Nothing else of the server's environment is passed on. A header field
+`X-Foo` becomes `HTTP_X_FOO`. A field sent more than once becomes one
+variable, its values joined with `, ` (`; ` for `Cookie`). Left out are:
+- the credentials (`Authorization`, `Proxy-Authorization`); the
+  program gets `REMOTE_USER` instead;
+- `Content-Length` (see `CONTENT_LENGTH`);
+- `Proxy`, which would set `HTTP_PROXY`, the outgoing proxy of many
+  HTTP libraries ("httpoxy");
+- fields whose names have characters other than letters, digits and
+  `-`, since `X_Foo` would otherwise pass for `X-Foo`.
+
+Programs run on port 443 only (port 80 only redirects).
 
 A CGI entry is looked up only in the directory where the request ends
 up. So `"name": "tools/run.cgi"` cannot work if the same directory also
@@ -452,7 +485,34 @@ not be root (uid or primary group 0), and must not be the
 such a configuration, and again per request. The program runs in its
 own process group, is fed its input and drained of its output
 concurrently, and is killed (with its children) when it exceeds
-`cgi_timeout`.
+`cgi_timeout`. When it exits, whatever it left running in its process
+group (a background job started with `&`, for example) is killed too,
+so a leftover cannot hold the response open or keep running. A
+program that needs a job to outlive the request should hand it to a
+service. Note that a process that leaves the group (`setsid`) escapes
+this, so it is not a sandbox.
+
+Resource limits come from `cgi_limits` (top level) and a cgi entry's
+own `limits`, which override them key by key. Each key is optional:
+
+| Key | Limit (setrlimit) | Range |
+|-----|-------------------|-------|
+| `cpu_seconds`  | CPU time (`RLIMIT_CPU`); `SIGXCPU`, then killed a second later | 1–86400 |
+| `memory_mb`    | virtual memory (`RLIMIT_AS`) | 1–1048576 |
+| `processes`    | processes of the program's **account** (`RLIMIT_NPROC`) | 1–65536 |
+| `open_files`   | open files (`RLIMIT_NOFILE`) | 4–65536 |
+| `file_size_mb` | size of a file it writes (`RLIMIT_FSIZE`) | 1–1048576 |
+
+The limits apply to the program and everything it starts, and they
+can only lower the server's own limits. `processes` counts every
+process of the account, including other requests' programs and
+anything else that runs as that user: with `"processes": 50`, a
+program cannot start when its account already has 50. `memory_mb`
+limits address space, not memory in use; some runtimes (Go, the JVM)
+reserve a lot of it, so leave them room. Without any configured
+limits, a program gets the server's limits, except that core dumps
+are always off: a dump holds request data, and the program's working
+directory is in the docroot.
 
 A program gets only stdin (the body), stdout (the response) and stderr,
 and no other descriptor of the server. Its stderr is read by the broker
@@ -722,9 +782,13 @@ account key lives is resolved in this order: the `--account-key`
 option, then the `acme_account_key` entry in the configuration file,
 then `acme-account.pem` next to the configuration file. The config
 entry exists for machines whose root filesystem is mounted read-only —
-point it at a writable location (e.g. `/var/lib/corehttpd/`). If the
-account key is lost, a new account is created on the next run. Keep the
-account key file safe (mode 0600, root only).
+point it at a writable location (e.g. `/var/lib/corehttpd/`). A new
+key, and with it a new ACME account, is created only when no file
+exists at that path. A file that exists but cannot be used (another
+key type such as RSA, an encrypted key, an unreadable file, a symlink
+to a missing file) is never replaced: the run stops with a message
+saying what is wrong. Keep the account key file safe (mode 0600, root
+only).
 
 ### From staging to production
 
@@ -797,8 +861,9 @@ certificates must still be ECDSA P-256 for corehttpd.
   listing.
 - Requests are parsed strictly: exactly one `Host` header is required,
   control characters and bare CR/LF are rejected (`400`), so is a
-  malformed or repeated `Content-Length`; `Transfer-Encoding` (chunked
-  bodies) gets `501`. The connection is closed after such errors.
+  malformed or repeated `Content-Length` and a repeated
+  `Content-Type`; `Transfer-Encoding` (chunked bodies) gets `501`. The
+  connection is closed after such errors.
 - After 10 failed Basic-auth attempts within 60 seconds, a client IP
   gets `429 Too Many Requests` on protected paths for the rest of that
   minute.
@@ -835,6 +900,11 @@ certificates must still be ECDSA P-256 for corehttpd.
   is root or shares its account with a CGI user: a CGI program running
   as the httpd's user could signal or stop it. Prefer a dedicated
   `httpd_user` over `nobody`, which other services often share.
+- CGI programs receive the client's address and the request's header
+  fields, including cookies, but never the Basic-auth credentials. The
+  broker builds their environment itself and checks the fields it gets
+  from the httpd. Resource limits (`cgi_limits`) are worth setting for
+  programs that process untrusted input.
 - `corehttpd-acme` keeps an ACME account key (mode 0600; location:
   `--account-key`, else `acme_account_key` in the config, else
   `acme-account.pem` next to the config). It identifies your ACME

@@ -1051,30 +1051,97 @@ static int pem_get_block(const char *buf, const char *label,
     return 0;
 }
 
-/* load an EC private key (SEC1 or PKCS#8, PEM or DER) into priv[32] */
-static int load_ec_key(const char *path, unsigned char priv[32]) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
+/* Load an EC private key (SEC1 or PKCS#8, PEM or DER) into priv[32].
+ * Returns 0, KEY_MISSING when nothing exists at path, or -1 with *why
+ * describing the problem.  Only KEY_MISSING may lead to a new key: a
+ * file that exists but cannot be used (another key type, encrypted,
+ * unreadable, a dangling symlink to an unmounted disk) must never be
+ * replaced, since it may be the only copy of an account key. */
+#define KEY_MISSING 1
+static int load_ec_key(const char *path, unsigned char priv[32],
+                       const char **why) {
+    static char msg[160];
+    *why = msg;
+    /* O_NONBLOCK: a FIFO planted at the path must not hang the run */
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        struct stat ls;
+        if (errno == ENOENT && lstat(path, &ls) < 0 && errno == ENOENT)
+            return KEY_MISSING;
+        if (errno == ENOENT)
+            snprintf(msg, sizeof msg, "is a symlink to a file that does "
+                     "not exist");
+        else
+            snprintf(msg, sizeof msg, "cannot be opened: %s",
+                     strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        snprintf(msg, sizeof msg, "is not a regular file");
+        return -1;
+    }
     unsigned char buf[65536];
-    size_t n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    if (n == 0 || n == sizeof buf - 1) return -1;
+    size_t n = 0;
+    for (;;) {
+        ssize_t r = read(fd, buf + n, sizeof buf - 1 - n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) {
+            snprintf(msg, sizeof msg, "cannot be read: %s", strerror(errno));
+            close(fd);
+            return -1;
+        }
+        if (r == 0 || (n += (size_t)r) == sizeof buf - 1) break;
+    }
+    close(fd);
+    if (n == 0) {
+        snprintf(msg, sizeof msg, "is empty");
+        return -1;
+    }
+    if (n == sizeof buf - 1) {
+        snprintf(msg, sizeof msg, "is too large to be a key (64 KB or "
+                 "more)");
+        return -1;
+    }
     buf[n] = 0;
 
     unsigned char der[4096];
     size_t derlen = 0;
     if (buf[0] == 0x30) {
-        if (n > sizeof der) return -1;
+        if (n > sizeof der) {
+            snprintf(msg, sizeof msg, "is not a P-256 key (DER too large)");
+            return -1;
+        }
         memcpy(der, buf, n);
         derlen = n;
     } else if (pem_get_block((char *)buf, "EC PRIVATE KEY",
                              der, &derlen, sizeof der) < 0 &&
                pem_get_block((char *)buf, "PRIVATE KEY",
                              der, &derlen, sizeof der) < 0) {
+        const char *s = (const char *)buf;
+        if (strstr(s, "ENCRYPTED"))
+            snprintf(msg, sizeof msg, "is encrypted (only unencrypted "
+                     "keys are supported)");
+        else if (strstr(s, "-----BEGIN RSA PRIVATE KEY-----"))
+            snprintf(msg, sizeof msg, "is an RSA key (an ECDSA P-256 key "
+                     "is needed)");
+        else if (buf[0] == '{')
+            snprintf(msg, sizeof msg, "is a JSON key (e.g. certbot's), "
+                     "which is not supported");
+        else
+            snprintf(msg, sizeof msg, "holds no \"EC PRIVATE KEY\" or "
+                     "\"PRIVATE KEY\" PEM block");
         return -1;
     }
-    if (!has_oid_prime256(der, derlen)) return -1;
-    if (der_scalar_in(der, der + derlen, priv) < 0) return -1;
+    if (!has_oid_prime256(der, derlen)) {
+        snprintf(msg, sizeof msg, "is not an ECDSA P-256 key");
+        return -1;
+    }
+    if (der_scalar_in(der, der + derlen, priv) < 0) {
+        snprintf(msg, sizeof msg, "is a malformed P-256 key");
+        return -1;
+    }
     return 0;
 }
 
@@ -1855,8 +1922,10 @@ static int write_all_fd(int fd, const char *p, size_t left) {
     }
     return 0;
 }
+/* no_replace: fail instead of replacing a file that appeared at path
+ * meanwhile (another run creating the same account key) */
 static void write_file_atomic(const char *path, const char *content,
-                              size_t len, mode_t mode) {
+                              size_t len, mode_t mode, int no_replace) {
     char tmp[1024];
     int pl = snprintf(tmp, sizeof tmp, "%s.new", path);
     if (pl < 0 || (size_t)pl >= sizeof tmp) die("output path too long: %s", path);
@@ -1875,6 +1944,27 @@ static void write_file_atomic(const char *path, const char *content,
         die("cannot write %s: %s", tmp, strerror(e));
     }
     close(fd);
+    if (no_replace) {
+        /* link() fails with EEXIST instead of replacing.  Filesystems
+         * without hard links (vfat) fall back to a re-check + rename. */
+        if (link(tmp, path) == 0) {
+            unlink(tmp);
+            return;
+        }
+        int e = errno;
+        struct stat ls;
+        if (e == EEXIST ||
+            ((e == EPERM || e == EOPNOTSUPP || e == ENOSYS) &&
+             lstat(path, &ls) == 0)) {
+            unlink(tmp);
+            die("%s appeared while this run was creating it (is another "
+                "corehttpd-acme running?); it was left unchanged", path);
+        }
+        if (e != EPERM && e != EOPNOTSUPP && e != ENOSYS) {
+            unlink(tmp);
+            die("cannot link %s to %s: %s", tmp, path, strerror(e));
+        }
+    }
     if (rename(tmp, path) < 0) {
         unlink(tmp);
         die("cannot rename %s to %s: %s", tmp, path, strerror(errno));
@@ -1883,13 +1973,14 @@ static void write_file_atomic(const char *path, const char *content,
 
 /* write a DER blob as a PEM file */
 static void write_pem(const char *path, const char *label,
-                      const unsigned char *der, size_t derlen, mode_t mode) {
+                      const unsigned char *der, size_t derlen, mode_t mode,
+                      int no_replace) {
     char *b64 = b64_pem(der, derlen);
     size_t cap = strlen(b64) + strlen(label) * 2 + 64;
     char *pem = xmalloc(cap);
     snprintf(pem, cap, "-----BEGIN %s-----\n%s-----END %s-----\n",
              label, b64, label);
-    write_file_atomic(path, pem, strlen(pem), mode);
+    write_file_atomic(path, pem, strlen(pem), mode, no_replace);
     free(b64);
     free(pem);
 }
@@ -2008,14 +2099,14 @@ static void fetch_cert(Acme *a, char **domains, int n_domains,
     free(cert_url_dup);
     if (!strstr(ob, "-----BEGIN CERTIFICATE-----"))
         die("downloaded certificate is not PEM");
-    write_file_atomic(cert_file, ob, strlen(ob), 0644);
+    write_file_atomic(cert_file, ob, strlen(ob), 0644, 0);
     free(ob);
 
     /* ---- save the private key as SEC1 PEM ---- */
     unsigned char der[256];
     size_t dn = sec1_der(der, sizeof der, kpriv, X, Y);
     if (!dn) die("key serialization failed");
-    write_pem(key_file, "EC PRIVATE KEY", der, dn, 0600);
+    write_pem(key_file, "EC PRIVATE KEY", der, dn, 0600, 0);
 
     printf("certificate for %s saved to %s (key %s)\n",
            domains[0], cert_file, key_file);
@@ -2064,9 +2155,11 @@ static void usage(FILE *out) {
         "                       http://<domain> (for testing)\n"
         "  -h, --help           show this help and exit\n"
         "\n"
-        "After new certificates are written, restart corehttpd to load\n"
-        "them.  Run this program from cron or a systemd timer, e.g.\n"
-        "daily, to renew certificates automatically.\n");
+        "The program exits with status 0 when it succeeded.  After new\n"
+        "certificates are written, reload corehttpd to use them:\n"
+        "  corehttpd-acme && pkill -HUP -x corehttpd\n"
+        "Run that from cron or a systemd timer, e.g. daily, to renew\n"
+        "certificates automatically.\n");
 }
 
 int main(int argc, char **argv) {
@@ -2201,7 +2294,17 @@ int main(int argc, char **argv) {
     /* ---- account key ---- */
     Acme a;
     memset(&a, 0, sizeof a);
-    if (load_ec_key(account_key, a.acct_priv) < 0) {
+    /* A new key (and so a new ACME account) only when there is no file
+     * at all.  Anything else that cannot be loaded stops the run with
+     * the file untouched: it may be the only copy of the account key. */
+    const char *why;
+    int lk = load_ec_key(account_key, a.acct_priv, &why);
+    if (lk < 0)
+        die("account key %s %s.\n"
+            "It was left unchanged.  Use --account-key (or acme_account_key "
+            "in the config) to name an ECDSA P-256 key, or move the file "
+            "away to create a new key and ACME account", account_key, why);
+    if (lk == KEY_MISSING) {
         unsigned char X[32], Y[32];
         printf("creating ECDSA P-256 account key %s\n", account_key);
         if (keygen(a.acct_priv, X, Y) < 0)
@@ -2209,7 +2312,7 @@ int main(int argc, char **argv) {
         unsigned char der[256];
         size_t n = sec1_der(der, sizeof der, a.acct_priv, X, Y);
         if (!n) die("key serialization failed");
-        write_pem(account_key, "EC PRIVATE KEY", der, n, 0600);
+        write_pem(account_key, "EC PRIVATE KEY", der, n, 0600, 1);
     }
     {
         unsigned char X[32], Y[32];
@@ -2264,6 +2367,7 @@ int main(int argc, char **argv) {
 
     printf("%s: %d issued, %d skipped\n", prog, issued, skipped);
     if (issued)
-        printf("restart corehttpd to load the new certificates\n");
+        printf("reload corehttpd to use the new certificates "
+               "(pkill -HUP -x corehttpd)\n");
     return 0;
 }
