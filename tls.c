@@ -37,6 +37,8 @@ struct TlsConn {
     int  hs_keys;                 /* ServerHello sent: client records must
                                      be encrypted from now on */
     int  handshake_done;
+    int  wbroken;                 /* a write failed (maybe mid-record):
+                                     nothing more may be sent */
     int64_t deadline_ms;          /* absolute limit for reads (0 = none) */
     int  pre_fd[2];               /* listening sockets (idle preemption) */
     int64_t last_rx;              /* mono_ms of the last bytes received */
@@ -119,16 +121,6 @@ static int ct_eq32(const unsigned char *a, const unsigned char *b) {
     unsigned char d = 0;
     for (int i = 0; i < 32; i++) d |= (unsigned char)(a[i] ^ b[i]);
     return d == 0;
-}
-
-static int send_raw_all(int fd, const void *buf, size_t n) {
-    const unsigned char *p = buf;
-    while (n) {
-        ssize_t w = write(fd, p, n);
-        if (w < 0) { if (errno == EINTR) continue; return -1; }
-        p += w; n -= (size_t)w;
-    }
-    return 0;
 }
 
 /* =====================================================================
@@ -1470,8 +1462,7 @@ static int tls_next_record(TlsConn *c, unsigned char *out, size_t cap,
 
 static void tls_send_alert(int fd, unsigned char desc) {
     unsigned char r[7] = { 21, 3, 3, 0, 2, 2, desc };
-    ssize_t ignored = write(fd, r, sizeof(r));
-    (void)ignored;
+    (void)io_write_all(fd, r, sizeof(r), mono_ms() + 1000);
 }
 
 /* Read one handshake message (possibly fragmented across records).  The
@@ -2017,12 +2008,15 @@ TlsConn *tls_server_handshake(Arena *a, int fd, const TlsKey *key,
     expand_label(c->client_ap_iv, 12, caps, "iv", NULL, 0);
     expand_label(c->server_ap_iv, 12, saps, "iv", NULL, 0);
 
-    /* ---- send server flight ---- */
+    /* ---- send server flight (within the handshake deadline) ---- */
     {
         unsigned char hdr[5] = { 22, 3, 3, (unsigned char)(shlen >> 8),
                                  (unsigned char)shlen };
-        if (send_raw_all(fd, hdr, 5) < 0 || send_raw_all(fd, sh, shlen) < 0)
+        if (io_write_all(fd, hdr, 5, c->deadline_ms) < 0 ||
+            io_write_all(fd, sh, shlen, c->deadline_ms) < 0) {
+            c->wbroken = 1;
             goto fail;
+        }
     }
     {
         size_t flight_len = eelen + certlen + cvlen + finlen;
@@ -2050,9 +2044,11 @@ TlsConn *tls_server_handshake(Arena *a, int fd, const TlsKey *key,
                                      (unsigned char)clen };
             gcm_encrypt(c->server_hs_key, nonce, hdr, 5, c->scratch, ptlen,
                         c->scratch, c->scratch + ptlen);
-            if (send_raw_all(fd, hdr, 5) < 0 ||
-                send_raw_all(fd, c->scratch, clen) < 0)
+            if (io_write_all(fd, hdr, 5, c->deadline_ms) < 0 ||
+                io_write_all(fd, c->scratch, clen, c->deadline_ms) < 0) {
+                c->wbroken = 1;
                 goto fail;
+            }
             done += chunk;
         }
     }
@@ -2102,7 +2098,7 @@ fail:
     secure_zero(c->server_hs_key, sizeof c->server_hs_key);
     secure_zero(c->server_hs_iv, sizeof c->server_hs_iv);
     if (rc < 0) {
-        tls_send_alert(fd, alert);
+        if (!c->wbroken) tls_send_alert(fd, alert);
         tls_close(c);
         return NULL;
     }
@@ -2161,26 +2157,34 @@ ssize_t tls_read(TlsConn *c, void *buf, size_t n) {
     }
 }
 
-ssize_t tls_write(TlsConn *c, const void *buf, size_t n) {
+/* Each record (header + ciphertext) is built in scratch and sent with one
+ * deadline-bounded write.  A record that could not be sent completely
+ * leaves the stream unusable, so the connection is marked broken: no
+ * further record (not even close_notify) may follow it. */
+ssize_t tls_write(TlsConn *c, const void *buf, size_t n,
+                  io_deadline_fn deadline, void *arg) {
     if (n == 0) return 0;
-    if (!c->handshake_done) return -1;
+    if (!c->handshake_done || c->wbroken) return -1;
     const unsigned char *p = buf;
     while (n > 0) {
         size_t chunk = n > TLS_MAX_PLAINTEXT ? TLS_MAX_PLAINTEXT : n;
         size_t ptlen = chunk + 1;                      /* + inner type */
         size_t clen = ptlen + 16;
-        if (clen > c->scratchcap) return -1;
-        memcpy(c->scratch, p, chunk);
-        c->scratch[chunk] = 0x17;                      /* application_data */
-        unsigned char hdr[5] = { 23, 3, 3, (unsigned char)(clen >> 8),
-                                 (unsigned char)clen };
+        if (5 + clen > c->scratchcap) return -1;
+        unsigned char *rec = c->scratch;
+        rec[0] = 23; rec[1] = 3; rec[2] = 3;
+        rec[3] = (unsigned char)(clen >> 8);
+        rec[4] = (unsigned char)clen;
+        memcpy(rec + 5, p, chunk);
+        rec[5 + chunk] = 0x17;                         /* application_data */
         unsigned char nonce[12];
         tls_nonce(nonce, c->server_ap_iv, c->seq_out++);
-        gcm_encrypt(c->server_ap_key, nonce, hdr, 5, c->scratch, ptlen,
-                    c->scratch, c->scratch + ptlen);
-        if (send_raw_all(c->fd, hdr, 5) < 0 ||
-            send_raw_all(c->fd, c->scratch, clen) < 0)
+        gcm_encrypt(c->server_ap_key, nonce, rec, 5, rec + 5, ptlen,
+                    rec + 5, rec + 5 + ptlen);
+        if (io_write_all_fn(c->fd, rec, 5 + clen, deadline, arg) < 0) {
+            c->wbroken = 1;
             return -1;
+        }
         p += chunk;
         n -= chunk;
     }
@@ -2227,19 +2231,17 @@ void tls_unread(TlsConn *c, const void *data, size_t n) {
 
 void tls_close(TlsConn *c) {
     if (!c) return;
-    if (c->handshake_done) {
-        /* best-effort close_notify */
+    if (c->handshake_done && !c->wbroken) {
+        /* best-effort close_notify, given at most a second: a client
+         * that does not read must not hold the server here.  It is
+         * skipped after a failed write, so a response that was cut short
+         * does not look complete. */
         unsigned char pt[3] = { 1, 0, 0x15 };      /* warning, close_notify */
-        size_t clen = 3 + 16;
-        unsigned char hdr[5] = { 23, 3, 3, 0, (unsigned char)clen };
+        unsigned char rec[5 + 3 + 16] = { 23, 3, 3, 0, 3 + 16 };
         unsigned char nonce[12];
         tls_nonce(nonce, c->server_ap_iv, c->seq_out++);
-        gcm_encrypt(c->server_ap_key, nonce, hdr, 5, pt, 3,
-                    c->scratch, c->scratch + 3);
-        ssize_t ignored;
-        ignored = send_raw_all(c->fd, hdr, 5);
-        ignored = send_raw_all(c->fd, c->scratch, clen);
-        (void)ignored;
+        gcm_encrypt(c->server_ap_key, nonce, rec, 5, pt, 3, rec + 5, rec + 8);
+        (void)io_write_all(c->fd, rec, sizeof rec, mono_ms() + 1000);
     }
     /* wipe keys and every buffer that held plaintext */
     if (c->rbbuf) secure_zero(c->rbbuf, c->rbcap);

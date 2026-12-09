@@ -16,8 +16,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -216,33 +219,243 @@ static int acl_intersect(Arena *a, const Acl *x, int nx, const Acl *y,
     return 0;
 }
 
-/* CGI programs must run as an existing, non-root user */
-static int cgi_user_ok(const char *user) {
+/* CGI programs must run as an existing account that is neither root
+ * (uid or primary group 0) nor the httpd's own account: a program
+ * running with the httpd's uid could kill or stop the httpd of every
+ * instance on the machine. */
+static int cgi_user_ok(const char *user, const Config *cfg) {
     struct passwd *pw = getpwnam(user);
     if (!pw) {
         fprintf(stderr, "config: CGI user '%s' does not exist\n", user);
         return 0;
     }
-    if (pw->pw_uid == 0) {
-        fprintf(stderr, "config: CGI user '%s' is root; CGI programs must "
-                "not run as root\n", user);
+    if (pw->pw_uid == 0 || pw->pw_gid == 0) {
+        fprintf(stderr, "config: CGI user '%s' is root or has primary group "
+                "0; CGI programs must not run with root privileges\n", user);
+        return 0;
+    }
+    if (pw->pw_uid == cfg->httpd_uid) {
+        fprintf(stderr, "config: CGI user '%s' is the same account (uid %u) "
+                "as httpd_user '%s'; a CGI program could then signal the "
+                "httpd.  Give the httpd or the CGI programs a dedicated "
+                "account\n", user, (unsigned)pw->pw_uid, cfg->httpd_user);
         return 0;
     }
     return 1;
 }
 
+/* ---- strict validation of the whole file before it is used ----
+ * A typo must never drop a restriction silently ("ip_alow", "Auth", a
+ * "subdirs" object instead of an array): unknown keys, values of the
+ * wrong type and out-of-range numbers are errors that name the place.
+ * Only the structure is checked here; parse_dir() checks the meaning. */
+static const char *const TOP_KEYS[] = {
+    "httpd_user", "cgi_user", "cert_file", "key_file", "letsencrypt_root",
+    "acme_account_key", "acme_url",            /* read by corehttpd-acme */
+    "access_log", "access_log_owner", "access_log_mode", "arena_size",
+    "defaults", "sites", NULL };
+static const char *const TIMEOUT_KEYS[] = {
+    "header_timeout", "body_timeout", "keepalive_timeout", "cgi_timeout",
+    NULL };
+static const char *const DIR_KEYS[] = {
+    "name", "documentroot", "deny", "auth", "ip_allow", "header_timeout",
+    "body_timeout", "keepalive_timeout", "cgi_timeout", "cgi", "subdirs",
+    NULL };
+static const char *const SITE_KEYS[] = {          /* DIR_KEYS + TLS */
+    "name", "documentroot", "deny", "auth", "ip_allow", "header_timeout",
+    "body_timeout", "keepalive_timeout", "cgi_timeout", "cgi", "subdirs",
+    "cert_file", "key_file", NULL };
+static const char *const AUTH_KEYS[] = { "user", "pass", NULL };
+static const char *const CGI_KEYS[] = { "name", "path", "user", NULL };
+
+#define ARENA_MIN (1u << 20)
+#define ARENA_MAX (1u << 30)
+
+static int cfg_bad(const char *where, const char *key, const char *what) {
+    fprintf(stderr, "config: %s: \"%s\" %s\n", where, key, what);
+    return -1;
+}
+
+static int check_keys(json_t *o, const char *const *keys, const char *where) {
+    const char *k;
+    json_t *v;
+    json_object_foreach(o, k, v) {
+        const char *const *a = keys;
+        while (*a && strcmp(*a, k)) a++;
+        if (!*a) return cfg_bad(where, k, "is not a setting known here (typo?)");
+    }
+    return 0;
+}
+
+static int check_strs(json_t *o, const char *const *keys, const char *where) {
+    for (; *keys; keys++) {
+        json_t *v = json_object_get(o, *keys);
+        if (v && !json_is_string(v))
+            return cfg_bad(where, *keys, "must be a string");
+    }
+    return 0;
+}
+
+static int check_timeouts(json_t *o, const char *where) {
+    for (const char *const *k = TIMEOUT_KEYS; *k; k++) {
+        json_t *v = json_object_get(o, *k);
+        if (v && (!json_is_integer(v) || json_integer_value(v) < 1 ||
+                  json_integer_value(v) > 86400))
+            return cfg_bad(where, *k, "must be a whole number of seconds "
+                           "from 1 to 86400");
+    }
+    return 0;
+}
+
+/* a file mode: octal digits in a string ("0640") or an integer */
+static int check_mode(json_t *o, const char *k, const char *where) {
+    json_t *v = json_object_get(o, k);
+    if (!v) return 0;
+    if (json_is_integer(v) && json_integer_value(v) >= 0 &&
+        json_integer_value(v) <= 07777)
+        return 0;
+    if (json_is_string(v)) {
+        const char *s = json_string_value(v);
+        char *end = NULL;
+        long m = s[0] ? strtol(s, &end, 8) : -1;
+        if (s[0] && !*end && m >= 0 && m <= 07777) return 0;
+    }
+    return cfg_bad(where, k, "must be an octal file mode such as \"0640\"");
+}
+
+static int check_dir(json_t *j, int is_site, const char *where) {
+    static const char *const strs[] = { "name", "documentroot", "cert_file",
+                                        "key_file", NULL };
+    if (!json_is_object(j)) {
+        fprintf(stderr, "config: %s: must be an object\n", where);
+        return -1;
+    }
+    if (check_keys(j, is_site ? SITE_KEYS : DIR_KEYS, where) < 0 ||
+        check_strs(j, strs, where) < 0 || check_timeouts(j, where) < 0)
+        return -1;
+    json_t *v = json_object_get(j, "deny");
+    if (v && !json_is_boolean(v))
+        return cfg_bad(where, "deny", "must be true or false");
+    v = json_object_get(j, "auth");
+    if (v) {
+        char w[600];
+        snprintf(w, sizeof w, "%s auth", where);
+        if (!json_is_object(v))
+            return cfg_bad(where, "auth", "must be an object with \"user\" "
+                           "and \"pass\"");
+        if (check_keys(v, AUTH_KEYS, w) < 0 || check_strs(v, AUTH_KEYS, w) < 0)
+            return -1;
+    }
+    v = json_object_get(j, "ip_allow");
+    if (v && !json_is_array(v))
+        return cfg_bad(where, "ip_allow", "must be an array of addresses");
+    v = json_object_get(j, "cgi");
+    if (v) {
+        if (!json_is_array(v))
+            return cfg_bad(where, "cgi", "must be an array of objects");
+        for (size_t i = 0; i < json_array_size(v); i++) {
+            json_t *e = json_array_get(v, i);
+            char w[600];
+            snprintf(w, sizeof w, "%s cgi[%zu]", where, i);
+            if (!json_is_object(e)) {
+                fprintf(stderr, "config: %s: must be an object\n", w);
+                return -1;
+            }
+            if (check_keys(e, CGI_KEYS, w) < 0 || check_strs(e, CGI_KEYS, w) < 0)
+                return -1;
+        }
+    }
+    v = json_object_get(j, "subdirs");
+    if (v) {
+        if (!json_is_array(v))
+            return cfg_bad(where, "subdirs", "must be an array of objects");
+        for (size_t i = 0; i < json_array_size(v); i++) {
+            json_t *e = json_array_get(v, i);
+            const char *n = json_is_string(json_object_get(e, "name"))
+                          ? json_string_value(json_object_get(e, "name")) : NULL;
+            char w[600];
+            if (n) snprintf(w, sizeof w, "%s/%s", where, n);
+            else   snprintf(w, sizeof w, "%s subdirs[%zu]", where, i);
+            if (check_dir(e, 0, w) < 0) return -1;
+        }
+    }
+    return 0;
+}
+
+static int config_validate(json_t *root) {
+    static const char *const strs[] = {
+        "httpd_user", "cgi_user", "cert_file", "key_file", "letsencrypt_root",
+        "acme_account_key", "acme_url", "access_log", "access_log_owner",
+        NULL };
+    if (!json_is_object(root)) {
+        fprintf(stderr, "config: the file must hold one JSON object\n");
+        return -1;
+    }
+    if (check_keys(root, TOP_KEYS, "top level") < 0 ||
+        check_strs(root, strs, "top level") < 0 ||
+        check_mode(root, "access_log_mode", "top level") < 0)
+        return -1;
+    json_t *v = json_object_get(root, "arena_size");
+    if (v && (!json_is_integer(v) || json_integer_value(v) < ARENA_MIN ||
+              json_integer_value(v) > ARENA_MAX))
+        return cfg_bad("top level", "arena_size", "must be a number of bytes "
+                       "from 1 MiB to 1 GiB");
+    v = json_object_get(root, "defaults");
+    if (v && (!json_is_object(v) ||
+              check_keys(v, TIMEOUT_KEYS, "defaults") < 0 ||
+              check_timeouts(v, "defaults") < 0)) {
+        if (!json_is_object(v))
+            fprintf(stderr, "config: \"defaults\" must be an object\n");
+        return -1;
+    }
+    v = json_object_get(root, "sites");
+    if (!json_is_array(v) || json_array_size(v) == 0) {
+        fprintf(stderr, "config: \"sites\" must be a non-empty array of "
+                "sites\n");
+        return -1;
+    }
+    for (size_t i = 0; i < json_array_size(v); i++) {
+        json_t *s = json_array_get(v, i);
+        const char *n = json_is_string(json_object_get(s, "name"))
+                      ? json_string_value(json_object_get(s, "name")) : NULL;
+        char w[600];
+        if (n) snprintf(w, sizeof w, "site %s", n);
+        else   snprintf(w, sizeof w, "sites[%zu]", i);
+        if (check_dir(s, 1, w) < 0) return -1;
+    }
+    return 0;
+}
+
+static int glob_match(const char *pat, const char *s, size_t slen);
+
+/* a cgi name is matched against request paths, which never contain
+ * empty, "." or ".." segments (path_is_clean): such a name could never
+ * be requested, so it is a mistake */
+static int cgi_name_ok(const char *name) {
+    if (!name || !*name) return 0;
+    for (const char *p = name; ; ) {
+        const char *e = strchr(p, '/');
+        size_t l = e ? (size_t)(e - p) : strlen(p);
+        if (l == 0 || (l == 1 && p[0] == '.') ||
+            (l == 2 && p[0] == '.' && p[1] == '.'))
+            return 0;
+        if (!e) return 1;
+        p = e + 1;
+    }
+}
+
 static DirCfg *parse_dir(Arena *a, json_t *j, DirCfg *parent,
-                         const Config *cfg, const char *forced_name) {
+                         const Config *cfg, const char *where) {
     if (!json_is_object(j)) return NULL;
     DirCfg *d = arena_alloc(a, sizeof(*d));
     if (!d) { fprintf(stderr, "config: out of memory\n"); return NULL; }
     memset(d, 0, sizeof(*d));
 
-    const char *nm = forced_name ? forced_name : j_str(j, "name");
+    const char *nm = j_str(j, "name");
     if (parent && (!nm || !*nm || strchr(nm, '/') ||
                    !strcmp(nm, ".") || !strcmp(nm, ".."))) {
-        fprintf(stderr, "config: every subdir needs a \"name\" that is a "
-                "single path component\n");
+        fprintf(stderr, "config: %s: every subdir needs a \"name\" that is "
+                "a single path component\n", where);
         return NULL;
     }
     if (nm && !(d->name = arena_strdup(a, nm))) {
@@ -255,7 +468,7 @@ static DirCfg *parse_dir(Arena *a, json_t *j, DirCfg *parent,
      * Anything but a JSON boolean is a config error (fail closed). */
     json_t *jdeny = json_object_get(j, "deny");
     if (jdeny && !json_is_boolean(jdeny)) {
-        fprintf(stderr, "config: \"deny\" must be true or false\n");
+        fprintf(stderr, "config: %s: \"deny\" must be true or false\n", where);
         return NULL;
     }
     d->deny = json_is_true(jdeny) || (parent && parent->deny);
@@ -264,13 +477,12 @@ static DirCfg *parse_dir(Arena *a, json_t *j, DirCfg *parent,
     const char *dr = j_str(j, "documentroot");
     if (!parent && !dr) {
         /* no silent default: a forgotten documentroot used to serve "/" */
-        fprintf(stderr, "config: site %s needs a \"documentroot\"\n",
-                nm ? nm : "?");
+        fprintf(stderr, "config: %s needs a \"documentroot\"\n", where);
         return NULL;
     }
     if (dr && dr[0] != '/') {
-        fprintf(stderr, "config: documentroot \"%s\" must be an absolute "
-                "path\n", dr);
+        fprintf(stderr, "config: %s: documentroot \"%s\" must be an absolute "
+                "path\n", where, dr);
         return NULL;
     }
     if (dr) {
@@ -299,7 +511,8 @@ static DirCfg *parse_dir(Arena *a, json_t *j, DirCfg *parent,
         /* empty credentials would let a client authenticate with an
          * empty "Basic :" header — refuse them at config load */
         if (!au || !*au || !ap || !*ap) {
-            fprintf(stderr, "config: auth needs a non-empty user and pass\n");
+            fprintf(stderr, "config: %s: auth needs a non-empty user and "
+                    "pass\n", where);
             return NULL;
         }
         d->auth_required = 1;
@@ -355,16 +568,17 @@ static DirCfg *parse_dir(Arena *a, json_t *j, DirCfg *parent,
         for (size_t i = 0; i < nadd; i++) {
             json_t *e = json_array_get(jcgi, i);
             const char *name = j_str(e, "name");
-            if (!name || !*name || name[0] == '/') {
-                fprintf(stderr, "config: every cgi entry needs a relative "
-                        "\"name\"\n");
+            if (!cgi_name_ok(name)) {
+                fprintf(stderr, "config: %s: every cgi entry needs a "
+                        "relative \"name\" without empty, \".\" or \"..\" "
+                        "components\n", where);
                 return NULL;
             }
             CgiProgram *slot = &d->cgi[d->n_cgi++];
             memset(slot, 0, sizeof(*slot));
             const char *pp = j_str(e, "path");
             const char *uu = j_str(e, "user");
-            if (!cgi_user_ok(uu ? uu : cfg->cgi_user)) return NULL;
+            if (!cgi_user_ok(uu ? uu : cfg->cgi_user, cfg)) return NULL;
             slot->name = arena_strdup(a, name);
             slot->path = pp ? arena_strdup(a, pp) : NULL;
             slot->user = uu ? arena_strdup(a, uu) : NULL;
@@ -380,9 +594,43 @@ static DirCfg *parse_dir(Arena *a, json_t *j, DirCfg *parent,
         d->subdirs = arena_alloc(a, sizeof(DirCfg *) * n);
         if (!d->subdirs) return NULL;
         for (size_t i = 0; i < n; i++) {
-            DirCfg *cd = parse_dir(a, json_array_get(subs, i), d, cfg, NULL);
+            json_t *sj = json_array_get(subs, i);
+            const char *sn = j_str(sj, "name");
+            char w[600];
+            if (sn) snprintf(w, sizeof w, "%s/%s", where, sn);
+            else    snprintf(w, sizeof w, "%s subdirs[%zu]", where, i);
+            DirCfg *cd = parse_dir(a, sj, d, cfg, w);
             if (!cd) return NULL;      /* config errors must be loud */
             d->subdirs[d->n_subdirs++] = cd;
+        }
+    }
+
+    /* A cgi entry is looked up only in the directory where the request
+     * walk ends.  If a subdir entry of this directory matches the entry's
+     * first path component, every request for it walks into that subdir
+     * instead: the program never runs, and for "dir/x.cgi" the script was
+     * served as a plain file -- its source. */
+    for (int i = 0; i < d->n_cgi; i++) {
+        const char *cn = d->cgi[i].name;
+        const char *sl = strchr(cn, '/');
+        size_t fl = sl ? (size_t)(sl - cn) : strlen(cn);
+        for (int k = 0; k < d->n_subdirs; k++) {
+            const char *sn = d->subdirs[k]->name;
+            int glob = strchr(sn, '*') || strchr(sn, '?');
+            if (glob ? !glob_match(sn, cn, fl)
+                     : (strlen(sn) != fl || memcmp(sn, cn, fl) != 0))
+                continue;
+            if (sl)
+                fprintf(stderr, "config: %s: cgi \"%s\" can never run: "
+                        "requests for \"%.*s/...\" go to the subdir entry "
+                        "\"%s\" and its own settings.  List it in that "
+                        "subdir's \"cgi\" as \"%s\" instead\n", where, cn,
+                        (int)fl, cn, sn, sl + 1);
+            else
+                fprintf(stderr, "config: %s: cgi \"%s\" can never run: the "
+                        "subdir entry \"%s\" matches the same name\n", where,
+                        cn, sn);
+            return NULL;
         }
     }
     return d;
@@ -419,7 +667,8 @@ Config *config_load(Arena *a, const char *path) {
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (sz < 0 || (uint64_t)sz >= a->size - a->used) {
+    if (sz < 0 || (uint64_t)sz >= (a->size - a->used) / 2) {
+        fprintf(stderr, "config: %s: unreadable or too large\n", path);
         fclose(f); return NULL;
     }
     char *raw = arena_alloc(a, (size_t)sz + 1);
@@ -430,8 +679,16 @@ Config *config_load(Arena *a, const char *path) {
     char *js = strip_jsonc(a, raw);
     if (!js) { fprintf(stderr, "config: out of memory\n"); return NULL; }
     json_error_t err;
-    json_t *root = json_loads(js, 0, &err);
-    if (!root) { fprintf(stderr, "json: %s\n", err.text); return NULL; }
+    /* a key given twice is a mistake too (the last one would win) */
+    json_t *root = json_loads(js, JSON_REJECT_DUPLICATES, &err);
+    if (!root) {
+        fprintf(stderr, "config: %s line %d: %s\n", path, err.line, err.text);
+        return NULL;
+    }
+    if (config_validate(root) < 0) {
+        json_decref(root);
+        return NULL;
+    }
 
     Config *c = arena_alloc(a, sizeof(*c));
     if (!c) { fprintf(stderr, "config: out of memory\n"); json_decref(root); return NULL; }
@@ -454,6 +711,30 @@ Config *config_load(Arena *a, const char *path) {
         fprintf(stderr, "config: out of memory\n");
         json_decref(root);
         return NULL;
+    }
+
+    /* the httpd must run unprivileged (corehttpd.txt), so refuse root;
+     * the uid is kept so that no CGI user can share it (cgi_user_ok) */
+    {
+        struct passwd *pw = getpwnam(c->httpd_user);
+        if (!pw) {
+            fprintf(stderr, "config: httpd_user '%s' does not exist\n",
+                    c->httpd_user);
+            json_decref(root);
+            return NULL;
+        }
+        if (pw->pw_uid == 0 || pw->pw_gid == 0) {
+            fprintf(stderr, "config: httpd_user '%s' is root or has primary "
+                    "group 0; the httpd must run unprivileged\n",
+                    c->httpd_user);
+            json_decref(root);
+            return NULL;
+        }
+        c->httpd_uid = pw->pw_uid;
+        if (pw->pw_uid == 65534 || !strcmp(pw->pw_name, "nobody"))
+            log_warn("config: httpd_user '%s' is the shared nobody account; "
+                     "any other service running as nobody can signal the "
+                     "httpd.  A dedicated account is safer", c->httpd_user);
     }
 
     json_t *defs = json_object_get(root, "defaults");
@@ -496,7 +777,9 @@ Config *config_load(Arena *a, const char *path) {
                 json_decref(root);
                 return NULL;
             }
-            sc->root = parse_dir(a, s, NULL, c, NULL);
+            char where[600];
+            snprintf(where, sizeof where, "site %s", sn);
+            sc->root = parse_dir(a, s, NULL, c, where);
             if (!sc->root) {
                 json_decref(root);
                 return NULL;
@@ -581,19 +864,23 @@ SiteCfg *config_find_site(Config *c, const char *host) {
     return c->n_sites ? c->sites[0] : NULL;
 }
 
-/* simple glob: '*' matches any run (possibly empty), '?' one char */
+/* simple glob: '*' matches any run (possibly empty), '?' one char.
+ * A '*' in the pattern is always a wildcard, also where the name has a
+ * literal '*': testing for a literal match first used to consume it as
+ * a plain character without a backtrack point, so "secret*" did not
+ * match "secret*x" and deny/auth/ip_allow patterns could be bypassed. */
 static int glob_match(const char *pat, const char *s, size_t slen) {
     size_t si = 0;
     const char *star = NULL;
     size_t backi = 0;
     const char *p = pat;
     while (si < slen) {
-        if (*p == '?' || *p == s[si]) {
-            p++;
-            si++;
-        } else if (*p == '*') {
+        if (*p == '*') {
             star = p++;
             backi = si;
+        } else if (*p == '?' || *p == s[si]) {
+            p++;
+            si++;
         } else if (star) {
             p = star + 1;
             backi++;
@@ -713,18 +1000,99 @@ static ssize_t conn_read(Conn *c, void *buf, size_t n) {
     return r;
 }
 
-/* the socket has SO_SNDTIMEO set, so a client that stops reading makes
- * write() fail instead of blocking the server forever */
+/* Request bodies and responses must move at no less than this average
+ * rate (bytes/s) once their initial allowance (body_timeout) is used up.
+ * The rate is counted on bytes actually transferred, never on a size the
+ * client announced: one process serves one connection at a time, so a
+ * client that trickles must lose the connection after about
+ * body_timeout seconds instead of holding the process for as long as a
+ * large Content-Length (or file) would otherwise allow. */
+#define MIN_TRANSFER_RATE 32768
+
+/* Start pacing a new response: from now on send_all() requires an
+ * average of MIN_TRANSFER_RATE after send_grace seconds, and never
+ * writes past cap (absolute mono_ms; 0 = no cap). */
+static void conn_start_response(Conn *c, int64_t cap) {
+    c->wstart = mono_ms();
+    c->wbase = c->nbytes;
+    c->wcap = cap;
+}
+
+/* Deadline of the current response.  Progress is what the client has
+ * acknowledged: bytes written minus what still sits in the socket's
+ * send queue.  Counting accepted writes instead would let the kernel's
+ * send buffer (megabytes with autotuning) stand in for a client that
+ * reads nothing.  The queue is in wire bytes (TLS adds ~22 per record),
+ * so this slightly under-counts, which only makes the rule stricter. */
+static int64_t conn_write_deadline(void *arg) {
+    const Conn *c = arg;
+    uint64_t sent = c->nbytes - c->wbase, acked = sent;
+    int queued = 0;
+    if (ioctl(c->fd, TIOCOUTQ, &queued) == 0 && queued > 0)
+        acked = sent > (uint64_t)queued ? sent - (uint64_t)queued : 0;
+    int64_t d = c->wstart + (int64_t)c->send_grace * 1000 +
+                (int64_t)(acked * 1000 / MIN_TRANSFER_RATE);
+    if (c->wcap && c->wcap < d) d = c->wcap;
+    return d;
+}
+
+/* Send all of buf as part of the current response.  Every write is
+ * bounded by the response's deadline, which is re-evaluated while the
+ * write waits (io_write_all_fn), so it moves only with data the client
+ * actually takes.  After a failure nothing more is sent on this
+ * connection. */
 static int send_all(Conn *c, const void *buf, size_t n) {
     const char *p = buf;
+    if (c->write_failed) return -1;
+    if (!c->wstart) conn_start_response(c, 0);
     while (n) {
-        ssize_t w = c->tls ? tls_write(c->tls, p, n) : write(c->fd, p, n);
-        if (w < 0) { if (errno == EINTR) continue; return -1; }
-        if (w == 0) return -1;
-        c->nbytes += (uint64_t)w;
-        p += w; n -= (size_t)w;
+        size_t chunk = n > 16384 ? 16384 : n;   /* one TLS record */
+        int rc = c->tls
+            ? (tls_write(c->tls, p, chunk, conn_write_deadline, c)
+                   == (ssize_t)chunk ? 0 : -1)
+            : io_write_all_fn(c->fd, p, chunk, conn_write_deadline, c);
+        if (rc < 0) {
+            c->write_failed = 1;
+            return -1;
+        }
+        c->nbytes += (uint64_t)chunk;
+        p += chunk;
+        n -= chunk;
     }
     return 0;
+}
+
+/* The response is out, but the client may still be sending a request
+ * body that was deliberately not read.  Closing now would answer those
+ * bytes with a RST, which can destroy the response before the client
+ * reads it.  So half-close and drain for a short, bounded time -- but
+ * stop as soon as another client is waiting: the drain is a courtesy
+ * and must not become a way to hold the process. */
+#define LINGER_MS        2000
+#define LINGER_MAX_BYTES (256 * 1024)
+static void lingering_close(Conn *c) {
+    shutdown(c->fd, SHUT_WR);
+    int64_t end = mono_ms() + LINGER_MS;
+    size_t total = 0;
+    char buf[4096];
+    while (total < LINGER_MAX_BYTES) {
+        int64_t rem = end - mono_ms();
+        if (rem <= 0) break;
+        struct pollfd pf[3] = {
+            { c->fd, POLLIN, 0 },
+            { c->pre_fd[0], POLLIN, 0 },     /* negative fds are ignored */
+            { c->pre_fd[1], POLLIN, 0 },
+        };
+        int r = poll(pf, 3, (int)rem);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        if ((pf[1].revents | pf[2].revents) & POLLIN) break;
+        if (!(pf[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+        ssize_t n = read(c->fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
 }
 
 /* error logging (defined in the logging section below) */
@@ -792,12 +1160,6 @@ static int path_is_clean(const char *path) {
  * HTTP request parser
  * ===================================================================== */
 #define MAX_HEADER_BYTES 8192
-
-/* Request bodies and responses must move at no less than this average
- * rate (bytes/s) on top of the configured timeout.  A deadline per
- * transfer keeps a trickling client from holding the (single-connection)
- * server indefinitely while still allowing large transfers. */
-#define MIN_TRANSFER_RATE 32768
 
 /* read up to the blank line ending the header block.  NULL with
  * *err = -1 on I/O error/timeout, 431 when the block is too large. */
@@ -892,8 +1254,7 @@ static int has_token(const char *v, const char *tok) {
     return 0;
 }
 
-int http_read_request(Arena *a, Conn *c, HttpRequest *r,
-                      int hdr_timeout, int body_timeout) {
+int http_read_request(Arena *a, Conn *c, HttpRequest *r, int hdr_timeout) {
     memset(r, 0, sizeof(*r));
     /* the whole header block must arrive within hdr_timeout */
     int64_t deadline = mono_ms() + (int64_t)hdr_timeout * 1000;
@@ -964,42 +1325,75 @@ int http_read_request(Arena *a, Conn *c, HttpRequest *r,
     }
     if (!r->host) return 400;              /* mandatory in HTTP/1.1 */
 
-    /* body */
-    if (r->content_length > 0) {
-        if (r->content_length > (long)(a->size - a->used)) return 413;
-        r->body = arena_alloc(a, (size_t)r->content_length + 1);
-        if (!r->body) return 413;
-        size_t got = 0;
-        /* bytes read_headers() consumed beyond the header belong to the body */
-        if (extra) {
-            if (extra > (size_t)r->content_length) {
-                /* excess = pipelined next request; give it back */
-                if (!c->tls) return -1;
-                tls_unread(c->tls, raw + hlen + 4 + r->content_length,
-                           extra - (size_t)r->content_length);
-                extra = (size_t)r->content_length;
-            }
-            memcpy(r->body, raw + hlen + 4, extra);
-            got = extra;
-        }
-        int64_t bdeadline = mono_ms() +
-            ((int64_t)body_timeout + r->content_length / MIN_TRANSFER_RATE) * 1000;
-        if (c->tls) tls_set_deadline(c->tls, bdeadline);
-        while (got < (size_t)r->content_length) {
-            if (!conn_wait(c, bdeadline, body_timeout)) return -1;
-            ssize_t n = conn_read(c, r->body + got, (size_t)r->content_length - got);
-            if (n <= 0) return -1;
-            got += (size_t)n;
-        }
-        r->body[r->content_length] = 0;
-        r->body_len = (size_t)r->content_length;
-    } else if (extra) {
-        /* stray bytes past the header on a body-less request: pipelined
-         * request bytes; push them back (TLS only) or reject */
+    /* The body is NOT read here.  Reading it before the request has been
+     * routed and authorized let any client hold the process with a large
+     * Content-Length (only CGI programs use a body; http_read_body reads
+     * it for them, skip_body drops one that already arrived).  Keep the
+     * bytes read_headers() consumed past the header block: the start of
+     * the body, then pipelined requests. */
+    if (c->tls) tls_set_deadline(c->tls, 0);
+    r->pre = raw + hlen + 4;
+    r->pre_len = extra;
+    size_t cl = (size_t)r->content_length;
+    if (extra > cl) {
+        /* pipelined requests: pushed back once the body (if any) is
+         * consumed or skipped; plain HTTP has no pushback */
         if (!c->tls) return -1;
-        tls_unread(c->tls, raw + hlen + 4, extra);
+        if (cl == 0) {
+            tls_unread(c->tls, r->pre, extra);
+            r->pre_len = 0;
+        }
+    }
+    return 0;
+}
+
+/* Read the request body (for a CGI program, after routing, deny, ACLs
+ * and authentication have passed).  The bytes that came with the header
+ * block are used first.  The rest must arrive at no less than
+ * MIN_TRANSFER_RATE on average after an allowance of grace_s seconds,
+ * counted on the bytes actually received, so a large Content-Length buys
+ * no time by itself.  Returns 0, -1 on I/O error or timeout, or 413 when
+ * the body does not fit in the arena. */
+int http_read_body(Arena *a, Conn *c, HttpRequest *r, int grace_s) {
+    if (r->content_length <= 0 || r->body_done) return 0;
+    size_t cl = (size_t)r->content_length;
+    if (cl >= a->size - a->used) return 413;
+    r->body = arena_alloc(a, cl + 1);
+    if (!r->body) return 413;
+    size_t got = r->pre_len < cl ? r->pre_len : cl;
+    memcpy(r->body, r->pre, got);
+    if (r->pre_len > cl)          /* pipelined bytes after it (TLS only) */
+        tls_unread(c->tls, r->pre + cl, r->pre_len - cl);
+    r->pre_len = 0;
+    int64_t start = mono_ms();
+    while (got < cl) {
+        int64_t deadline = start + (int64_t)grace_s * 1000 +
+                           (int64_t)got * 1000 / MIN_TRANSFER_RATE;
+        if (c->tls) tls_set_deadline(c->tls, deadline);
+        if (!conn_wait(c, deadline, grace_s)) return -1;
+        ssize_t n = conn_read(c, r->body + got, cl - got);
+        if (n <= 0) return -1;
+        got += (size_t)n;
     }
     if (c->tls) tls_set_deadline(c->tls, 0);
+    r->body[cl] = 0;
+    r->body_len = cl;
+    r->body_done = 1;
+    return 0;
+}
+
+/* For a response that does not use the request body: drop a body that
+ * arrived completely with the header block (pushing back what follows
+ * it).  Returns 0 when the connection can carry another request, -1 when
+ * body bytes are still unread (the caller must close the connection). */
+static int skip_body(Conn *c, HttpRequest *r) {
+    if (r->content_length <= 0 || r->body_done) return 0;
+    size_t cl = (size_t)r->content_length;
+    if (r->pre_len < cl) return -1;
+    if (r->pre_len > cl)          /* TLS only, see http_read_request */
+        tls_unread(c->tls, r->pre + cl, r->pre_len - cl);
+    r->pre_len = 0;
+    r->body_done = 1;
     return 0;
 }
 
@@ -1016,6 +1410,7 @@ static int send_simple(Conn *c, int code, const char *reason,
         "\r\n", code, reason, body_len, close_conn ? "close" : "keep-alive",
         extra ? extra : "");
     if (n < 0 || (size_t)n >= sizeof(hdr)) return -1;
+    conn_start_response(c, 0);
     if (send_all(c, hdr, (size_t)n) < 0) return -1;
     if (!head_only && body && body_len) {
         if (send_all(c, body, body_len) < 0) return -1;
@@ -1023,10 +1418,21 @@ static int send_simple(Conn *c, int code, const char *reason,
     return 0;
 }
 
-int http_send_simple(Conn *c, int code, const char *reason,
-                     const char *extra, const char *body,
-                     size_t body_len, int head_only) {
-    return send_simple(c, code, reason, extra, body, body_len, head_only, 0);
+/* Answer a request without using its body.  A body that already arrived
+ * with the header block is skipped and the connection stays usable; a
+ * body still on its way is not read at all: the response says
+ * "Connection: close" and the connection is closed after a short drain
+ * (lingering_close).  Returns 1 when another request may follow. */
+static int respond(Conn *c, HttpRequest *req, int code, const char *reason,
+                   const char *extra, const char *body, size_t body_len,
+                   int head_only, int force_close) {
+    int unread = skip_body(c, req) < 0;
+    int close_conn = force_close || unread || !req->keep_alive;
+    if (unread) c->linger = 1;
+    if (send_simple(c, code, reason, extra, body, body_len, head_only,
+                    close_conn) < 0)
+        return 0;
+    return !close_conn;
 }
 
 static const char *status_reason(int code) {
@@ -1047,11 +1453,12 @@ static const char *status_reason(int code) {
 }
 
 /* error response after which the connection is closed */
-static void send_error_close(Conn *c, int code, int head_only) {
+static void send_error_close(Conn *c, HttpRequest *req, int code,
+                             int head_only) {
     char body[64];
     int bl = snprintf(body, sizeof body, "%d %s\n", code, status_reason(code));
-    send_simple(c, code, status_reason(code), NULL, body, (size_t)bl,
-                head_only, 1);
+    respond(c, req, code, status_reason(code), NULL, body, (size_t)bl,
+            head_only, 1);
 }
 
 /* =====================================================================
@@ -1207,9 +1614,11 @@ static int path_prefix(const char *root, const char *p) {
  * root and name the same inode), so swapping a symlink between check
  * and open does not help.  Returns 0 when served, -1 before anything
  * was sent (errno set), -2 when the response was cut short (the
- * connection must be closed). */
+ * connection must be closed).  The transfer is paced by send_all(): the
+ * client must keep up with MIN_TRANSFER_RATE after the allowance, so a
+ * slow reader cannot hold the process for longer than that. */
 static int serve_file(Conn *c, const char *root, const char *fullpath,
-                      int head_only, int send_timeout) {
+                      int head_only, int close_conn) {
     int f = open(fullpath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
     if (f < 0) return -1;
     struct stat st, st2;
@@ -1241,19 +1650,16 @@ static int serve_file(Conn *c, const char *root, const char *fullpath,
         "Server: corehttpd\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %lld\r\n"
-        "Connection: keep-alive\r\n\r\n",
-        ct, (long long)st.st_size);
+        "Connection: %s\r\n\r\n",
+        ct, (long long)st.st_size, close_conn ? "close" : "keep-alive");
     if (n < 0 || (size_t)n >= sizeof(hdr)) { close(f); return -1; }
+    conn_start_response(c, 0);
     if (send_all(c, hdr, (size_t)n) < 0) { close(f); return -2; }
     if (!head_only) {
-        /* send exactly st_size bytes (the announced length), at no less
-         * than MIN_TRANSFER_RATE on average */
-        int64_t deadline = mono_ms() +
-            ((int64_t)send_timeout + st.st_size / MIN_TRANSFER_RATE) * 1000;
+        /* send exactly st_size bytes (the announced length) */
         char buf[65536];
         off_t left = st.st_size;
         while (left > 0) {
-            if (mono_ms() > deadline) { close(f); return -2; }
             size_t want = left < (off_t)sizeof buf ? (size_t)left : sizeof buf;
             ssize_t r = read(f, buf, want);
             if (r < 0 && errno == EINTR) continue;
@@ -1345,9 +1751,21 @@ static int cgi_header_end(const char *h, size_t hl, size_t *hdr_len,
  * to the end marker, even after the client went away, so the channel
  * stays in sync.  *sent: something reached the client; *chan_ok = 0
  * when the broker channel broke (timeout, protocol error).  Returns the
- * HTTP status. */
+ * HTTP status.
+ *
+ * Timing.  The client gets the output until client_deadline at most (the
+ * broker kills the program at cgi_timeout anyway), paced by send_all():
+ * every write ends by client_deadline, and a client slower than
+ * MIN_TRANSFER_RATE is dropped earlier.  After that the frames are only
+ * drained.  While the relay writes to the client the broker may be
+ * blocked on the channel, but once draining starts it delivers the end
+ * marker within about a second (its program is past its deadline by
+ * then).  broker_deadline leaves a wide margin on top of that, so it can
+ * only expire for a broker that is really stuck -- never because the
+ * client read slowly (that used to break the channel and stop CGI for
+ * good). */
 static int relay_cgi(Conn *c, int cgi_fd, int head_only, int cgi_timeout,
-                     int send_timeout, int *sent, int *chan_ok) {
+                     int *sent, int *chan_ok) {
     static char buf[65536];
     char hdr[8192];
     size_t hl = 0;
@@ -1355,15 +1773,15 @@ static int relay_cgi(Conn *c, int cgi_fd, int head_only, int cgi_timeout,
     int status = 502, client_ok = 1;
     int64_t start = mono_ms();
     int64_t client_deadline = start + (int64_t)(cgi_timeout + 5) * 1000;
-    int64_t hard_deadline = start +
-        (int64_t)(cgi_timeout + send_timeout + 15) * 1000;
+    int64_t broker_deadline = start + (int64_t)(cgi_timeout + 30) * 1000;
+    conn_start_response(c, client_deadline);
     *sent = 0;
     *chan_ok = 1;
     for (;;) {
         uint32_t len;
-        if (read_full_deadline(cgi_fd, &len, 4, hard_deadline) < 0 ||
+        if (read_full_deadline(cgi_fd, &len, 4, broker_deadline) < 0 ||
             len > sizeof buf ||
-            (len && read_full_deadline(cgi_fd, buf, len, hard_deadline) < 0)) {
+            (len && read_full_deadline(cgi_fd, buf, len, broker_deadline) < 0)) {
             *chan_ok = 0;
             break;
         }
@@ -1522,7 +1940,11 @@ static int wait_keepalive(struct SrvCtx *ctx, Conn *c, int secs) {
     return -1;                            /* new connection pending */
 }
 
-/* Main per-connection handler. */
+/* Main per-connection handler.  Every answer goes through respond() /
+ * send_error_close() (which settle the request body: skipped when it
+ * already arrived, otherwise left unread and the connection closed),
+ * serve_file() or relay_cgi().  A request body is read only for a CGI
+ * program, after deny, ip_allow and authentication have passed. */
 static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
     struct sockaddr_in peer; socklen_t pl = sizeof(peer);
     memset(&peer, 0, sizeof peer);
@@ -1532,14 +1954,15 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
     uint32_t ip_u32 = ntohl(peer.sin_addr.s_addr);
     const Config *cfg = ctx->cfg;
 
-    /* a client that stops reading cannot stall a write for longer than
-     * the body timeout */
+    /* only a backstop: writes to the client are non-blocking and paced
+     * (send_all, tls.c) and do not rely on this timeout */
     struct timeval tv = { .tv_sec = cfg->def_body_timeout, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 
     Conn conn = { .fd = fd, .tls = NULL, .nbytes = 0,
                   .pre_fd = { ctx->srv80, ctx->srv443 },
-                  .last_rx = mono_ms() };
+                  .last_rx = mono_ms(),
+                  .send_grace = cfg->def_body_timeout };
     if (is_tls) {
         conn.tls = tls_server_handshake(ctx->arena, fd, cfg->tls_key,
                                         pick_site_key, ctx->cfg,
@@ -1566,11 +1989,11 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
         uint64_t bytes0 = conn.nbytes;
         int status = 500;
         const char *auth_user = NULL;
+        int more = 0;          /* the connection may carry another request */
 
         HttpRequest req;
         int r = http_read_request(ctx->arena, &conn, &req,
-                                  cfg->def_header_timeout,
-                                  cfg->def_body_timeout);
+                                  cfg->def_header_timeout);
         if (r < 0) {
             log_debug("client %s: request read failed or timed out", ip);
             break;
@@ -1579,7 +2002,7 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
         if (r > 0) {
             /* malformed request: answer and close */
             status = r;
-            send_error_close(&conn, status, head_only);
+            send_error_close(&conn, &req, status, head_only);
             access_log_request(ctx, &peer, &req, NULL, status,
                                conn.nbytes - bytes0);
             break;
@@ -1590,7 +2013,7 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
          * "/./.git/config").  Refuse them, and anything not absolute. */
         if (!path_is_clean(req.path)) {
             status = 400;
-            send_error_close(&conn, status, head_only);
+            send_error_close(&conn, &req, status, head_only);
             access_log_request(ctx, &peer, &req, NULL, status,
                                conn.nbytes - bytes0);
             break;
@@ -1599,7 +2022,7 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
         SiteCfg *site = config_find_site(ctx->cfg, req.host);
         if (!site) {
             status = 404;
-            send_error_close(&conn, status, head_only);
+            send_error_close(&conn, &req, status, head_only);
             access_log_request(ctx, &peer, &req, NULL, status,
                                conn.nbytes - bytes0);
             break;
@@ -1615,7 +2038,7 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
                     : NULL;
         if (!eff) {
             status = path_scratch ? 414 : 500;
-            send_error_close(&conn, status, head_only);
+            send_error_close(&conn, &req, status, head_only);
             access_log_request(ctx, &peer, &req, NULL, status,
                                conn.nbytes - bytes0);
             break;
@@ -1625,15 +2048,15 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
         if (!is_tls) {
             if (strcmp(req.method, "GET") && strcmp(req.method, "HEAD")) {
                 status = 405;
-                http_send_simple(&conn, 405, "Method Not Allowed",
-                                 "Allow: GET, HEAD\r\n", "no\r\n", 4, head_only);
+                more = respond(&conn, &req, 405, "Method Not Allowed",
+                               "Allow: GET, HEAD\r\n", "no\r\n", 4,
+                               head_only, 0);
                 access_log_request(ctx, &peer, &req, NULL, status,
                                    conn.nbytes - bytes0);
-                if (!req.keep_alive) break;
+                if (!more) break;
                 continue;
             }
             static const char acme[] = "/.well-known/acme-challenge/";
-            int close_after = 0;
             if (!strncmp(req.path, acme, sizeof acme - 1)) {
                 const char *tok = req.path + sizeof acme - 1;
                 const char *le_root = cfg->letsencrypt_root
@@ -1642,18 +2065,24 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
                 char full[1024];
                 int fl = snprintf(full, sizeof(full), "%s/%s", le_root, tok);
                 int rc = -1;
-                if (*tok && fl > 0 && (size_t)fl < sizeof full)
-                    rc = serve_file(&conn, le_root, full, head_only,
-                                    cfg->def_body_timeout);
-                if (rc == 0) {
-                    status = 200;
-                } else if (rc == -2) {
-                    status = 200;
-                    close_after = 1;
+                if (skip_body(&conn, &req) < 0) {
+                    /* a file takes no body; this one is still arriving */
+                    status = 413;
+                    send_error_close(&conn, &req, status, head_only);
                 } else {
-                    status = 404;
-                    http_send_simple(&conn, 404, "Not Found", NULL,
-                                     "not found\n", 10, head_only);
+                    if (*tok && fl > 0 && (size_t)fl < sizeof full)
+                        rc = serve_file(&conn, le_root, full, head_only,
+                                        !req.keep_alive);
+                    if (rc == 0) {
+                        status = 200;
+                        more = req.keep_alive;
+                    } else if (rc == -2) {
+                        status = 200;          /* cut short: close */
+                    } else {
+                        status = 404;
+                        more = respond(&conn, &req, 404, "Not Found", NULL,
+                                       "not found\n", 10, head_only, 0);
+                    }
                 }
             } else {
                 char *loc = arena_sprintf(ctx->arena,
@@ -1661,17 +2090,16 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
                                           req.host, req.path);
                 if (!loc) {
                     status = 500;
-                    send_error_close(&conn, status, head_only);
-                    close_after = 1;
+                    send_error_close(&conn, &req, status, head_only);
                 } else {
                     status = 301;
-                    http_send_simple(&conn, 301, "Moved Permanently", loc,
-                                     "", 0, head_only);
+                    more = respond(&conn, &req, 301, "Moved Permanently", loc,
+                                   "", 0, head_only, 0);
                 }
             }
             access_log_request(ctx, &peer, &req, NULL, status,
                                conn.nbytes - bytes0);
-            if (close_after || !req.keep_alive) break;
+            if (!more) break;
             continue;
         }
 
@@ -1679,31 +2107,32 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
         if (eff->deny) {
             status = 404;
             log_debug("client %s: denied subdir", ip);
-            http_send_simple(&conn, 404, "Not Found", NULL, "not found\n", 10,
-                             head_only);
+            more = respond(&conn, &req, 404, "Not Found", NULL, "not found\n",
+                           10, head_only, 0);
             access_log_request(ctx, &peer, &req, NULL, status,
                                conn.nbytes - bytes0);
-            if (!req.keep_alive) break;
+            if (!more) break;
             continue;
         }
 
         /* ---- restrictions ---- */
         if (!ip_allowed(eff, &peer)) {
             status = 403;
-            http_send_simple(&conn, 403, "Forbidden", NULL, "forbidden\n", 10, head_only);
+            more = respond(&conn, &req, 403, "Forbidden", NULL, "forbidden\n",
+                           10, head_only, 0);
             access_log_request(ctx, &peer, &req, NULL, status,
                                conn.nbytes - bytes0);
-            if (!req.keep_alive) break;
+            if (!more) break;
             continue;
         }
         if (eff->auth_required && authfail_blocked(ip_u32)) {
             status = 429;
-            http_send_simple(&conn, 429, "Too Many Requests",
-                             "Retry-After: 60\r\n", "too many attempts\n", 18,
-                             head_only);
+            more = respond(&conn, &req, 429, "Too Many Requests",
+                           "Retry-After: 60\r\n", "too many attempts\n", 18,
+                           head_only, 0);
             access_log_request(ctx, &peer, &req, NULL, status,
                                conn.nbytes - bytes0);
-            if (!req.keep_alive) break;
+            if (!more) break;
             continue;
         }
         int auth_ok = auth_check(eff, req.authorization);
@@ -1711,12 +2140,12 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
             authfail_note(ip_u32, !auth_ok);
         if (!auth_ok) {
             status = 401;
-            http_send_simple(&conn, 401, "Unauthorized",
-                "WWW-Authenticate: Basic realm=\"corehttpd\"\r\n",
-                "auth required\n", 14, head_only);
+            more = respond(&conn, &req, 401, "Unauthorized",
+                           "WWW-Authenticate: Basic realm=\"corehttpd\"\r\n",
+                           "auth required\n", 14, head_only, 0);
             access_log_request(ctx, &peer, &req, NULL, status,
                                conn.nbytes - bytes0);
-            if (!req.keep_alive) break;
+            if (!more) break;
             continue;
         }
         if (eff->auth_required) auth_user = eff->auth_user;
@@ -1728,8 +2157,21 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
             const char *path_info = NULL;
             if (cgi_lookup(eff, rest_n, &path_info)) {
                 int responded = 0;
-                if (req.body_len > CGI_MAX_BODY) {
-                    status = 413;
+                /* only now, for a request that is allowed, is the body
+                 * read (paced: see http_read_body) */
+                int br = req.content_length > (long)CGI_MAX_BODY
+                       ? 413
+                       : http_read_body(ctx->arena, &conn, &req,
+                                        cfg->def_body_timeout);
+                if (br < 0) {
+                    log_debug("client %s: request body read failed or timed "
+                              "out", ip);
+                    access_log_request(ctx, &peer, &req, auth_user, 408,
+                                       conn.nbytes - bytes0);
+                    break;
+                }
+                if (br > 0) {
+                    status = br;
                 } else if (ctx->cgi_fd < 0) {
                     status = 502;
                 } else if (cgi_send_request(ctx->cgi_fd, req.method,
@@ -1742,8 +2184,7 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
                 } else {
                     int chan_ok;
                     status = relay_cgi(&conn, ctx->cgi_fd, head_only,
-                                       eff->cgi_timeout, cfg->def_body_timeout,
-                                       &responded, &chan_ok);
+                                       eff->cgi_timeout, &responded, &chan_ok);
                     if (!chan_ok) {
                         log_err("cgi: broker channel broken; CGI disabled");
                         close(ctx->cgi_fd);
@@ -1755,7 +2196,7 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
                                  ip, req.path);
                     }
                 }
-                if (!responded) send_error_close(&conn, status, head_only);
+                if (!responded) send_error_close(&conn, &req, status, head_only);
                 access_log_request(ctx, &peer, &req, auth_user, status,
                                    conn.nbytes - bytes0);
                 break;      /* CGI output has no length: close the connection */
@@ -1767,7 +2208,7 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
         int fl = snprintf(full, sizeof(full), "%s/%s", fs_path, rest);
         if (fl < 0 || (size_t)fl >= sizeof(full)) {
             status = 414;
-            send_error_close(&conn, status, head_only);
+            send_error_close(&conn, &req, status, head_only);
             access_log_request(ctx, &peer, &req, auth_user, status,
                                conn.nbytes - bytes0);
             break;
@@ -1778,15 +2219,23 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
             static const char suffix[] = "/index.html";   /* 11 + NUL */
             if (flen + sizeof(suffix) > sizeof(full)) {
                 status = 414;
-                send_error_close(&conn, status, head_only);
+                send_error_close(&conn, &req, status, head_only);
                 access_log_request(ctx, &peer, &req, auth_user, status,
                                    conn.nbytes - bytes0);
                 break;
             }
             memcpy(full + flen, suffix, sizeof(suffix));
         }
-        int rc = serve_file(&conn, fs_path, full, head_only,
-                            cfg->def_body_timeout);
+        /* a file takes no request body: one that came with the header
+         * block is skipped, one still arriving is refused unread */
+        if (skip_body(&conn, &req) < 0) {
+            status = 413;
+            send_error_close(&conn, &req, status, head_only);
+            access_log_request(ctx, &peer, &req, auth_user, status,
+                               conn.nbytes - bytes0);
+            break;
+        }
+        int rc = serve_file(&conn, fs_path, full, head_only, !req.keep_alive);
         if (rc == -1) {
             /* a missing file is "not found"; an unreadable one is
              * "forbidden" (the httpd process reads files — authentication
@@ -1794,19 +2243,23 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
             int nf = (errno == ENOENT || errno == ENOTDIR);
             status = nf ? 404 : 403;
             log_debug("client %s: %s: %s", ip, full, strerror(errno));
-            http_send_simple(&conn, status,
-                             nf ? "Not Found" : "Forbidden", NULL,
-                             nf ? "not found\n" : "forbidden\n", 10,
-                             head_only);
+            more = respond(&conn, &req, status,
+                           nf ? "Not Found" : "Forbidden", NULL,
+                           nf ? "not found\n" : "forbidden\n", 10,
+                           head_only, 0);
         } else {
             status = 200;
+            more = rc == 0 && req.keep_alive;
         }
         access_log_request(ctx, &peer, &req, auth_user, status,
                            conn.nbytes - bytes0);
-        if (rc == -2 || !req.keep_alive) break;
+        if (!more) break;
     }
 
     if (conn.tls) tls_close(conn.tls);
+    /* a request body was left unread: drain briefly so the response is
+     * not destroyed by a RST (pointless after a failed write) */
+    if (conn.linger && !conn.write_failed) lingering_close(&conn);
     close(fd);
 }
 
@@ -1937,12 +2390,177 @@ static void kill_cgi(pid_t pid) {
     kill(pid, SIGKILL);
 }
 
+/* close every descriptor from lowfd up: close_range() where the kernel
+ * has it (5.9+), otherwise up to the descriptor limit */
+static void close_fds_from(int lowfd) {
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, (unsigned)lowfd, ~0U, 0) == 0) return;
+#endif
+    long max = 1024;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+        (long)rl.rlim_cur > max)
+        max = (long)rl.rlim_cur;
+    if (max > (1L << 20)) max = 1L << 20;
+    for (long fd = lowfd; fd < max; fd++) close((int)fd);
+}
+
+/* A CGI program's stderr goes to a pipe the broker reads.  Each line is
+ * logged with the program's name, control and non-ASCII bytes escaped,
+ * so a program can neither forge error-log lines nor fill the log: at
+ * most CGI_STDERR_MAX bytes are logged per request. */
+#define CGI_STDERR_MAX  8192
+#define CGI_STDERR_LINE 400
+typedef struct {
+    const char *prog;
+    char   line[CGI_STDERR_LINE];
+    size_t len, logged, dropped;
+} CgiStderr;
+
+static void cgi_stderr_flush(CgiStderr *e) {
+    if (!e->len) return;
+    if (e->logged >= CGI_STDERR_MAX) {
+        e->dropped += e->len;
+        e->len = 0;
+        return;
+    }
+    char esc[4 * CGI_STDERR_LINE + 1];
+    size_t o = 0;
+    for (size_t i = 0; i < e->len; i++) {
+        unsigned char ch = (unsigned char)e->line[i];
+        if (ch < 0x20 || ch >= 0x7f || ch == '\\') {
+            snprintf(esc + o, sizeof esc - o, "\\x%02x", ch);
+            o += 4;
+        } else {
+            esc[o++] = (char)ch;
+        }
+    }
+    esc[o] = 0;
+    log_warn("cgi %s: %s", e->prog, esc);
+    e->logged += e->len;
+    e->len = 0;
+}
+
+static void cgi_stderr_feed(CgiStderr *e, const char *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == '\n') {
+            cgi_stderr_flush(e);
+            continue;
+        }
+        e->line[e->len++] = p[i];
+        if (e->len == sizeof e->line) cgi_stderr_flush(e);
+    }
+}
+
+static void cgi_stderr_end(CgiStderr *e) {
+    cgi_stderr_flush(e);
+    if (e->dropped)
+        log_warn("cgi %s: %zu more bytes of stderr not logged", e->prog,
+                 e->dropped);
+    e->dropped = 0;
+}
+
+/* ---- programs that outlive their response ----
+ * A response is complete when the program closes its output, and the
+ * broker then takes the next request at once.  A program that is still
+ * running (it closed stdout early, or was killed and has not exited yet)
+ * is kept here and killed at its own deadline from the broker's loops.
+ * Waiting for it inline used to delay the next request by up to a whole
+ * cgi_timeout, long enough for the httpd to give up on the channel.
+ * Entries are only ever reaped through this table (or by the idle-time
+ * sweep, which removes them), so a pid is never killed after it was
+ * reaped and possibly reused. */
+#define CGI_STRAGGLERS 256
+static struct {
+    pid_t   pid;
+    int64_t deadline;          /* kill at this time (mono_ms) */
+    int     killed;            /* 1 = SIGKILL sent, 2 = also reported */
+    char    prog[96];
+} g_strag[CGI_STRAGGLERS];
+static int g_nstrag;
+static int64_t g_strag_next;   /* when the table needs a look (0 = never) */
+static volatile sig_atomic_t g_cgi_stop;   /* SIGTERM seen (run_cgi) */
+
+static void straggler_drop(int i) {
+    g_strag[i] = g_strag[--g_nstrag];
+}
+
+static void straggler_add(pid_t pid, int64_t deadline, int killed,
+                          const char *prog) {
+    if (g_nstrag == CGI_STRAGGLERS) {
+        /* full (programs pile up faster than they time out): kill the
+         * one due first now; the idle sweep reaps it later */
+        int k = 0;
+        for (int i = 1; i < g_nstrag; i++)
+            if (g_strag[i].deadline < g_strag[k].deadline) k = i;
+        if (!g_strag[k].killed) {
+            log_warn("cgi: too many lingering programs, killing %s (pid %d)",
+                     g_strag[k].prog, (int)g_strag[k].pid);
+            kill_cgi(g_strag[k].pid);
+        }
+        straggler_drop(k);
+    }
+    g_strag[g_nstrag].pid = pid;
+    g_strag[g_nstrag].deadline = deadline;
+    g_strag[g_nstrag].killed = killed;
+    snprintf(g_strag[g_nstrag].prog, sizeof g_strag[g_nstrag].prog, "%s",
+             prog);
+    g_nstrag++;
+    if (!g_strag_next || deadline < g_strag_next) g_strag_next = deadline;
+}
+
+/* Reap the stragglers that exited, kill the ones past their deadline.
+ * Returns when to look again (mono_ms), or 0 when nothing is pending.
+ * The table is only scanned when something is due, so stragglers do not
+ * slow down the I/O loop of the current request. */
+static int64_t stragglers_service(void) {
+    if (!g_nstrag) return g_strag_next = 0;
+    int64_t now = mono_ms(), next = 0;
+    if (g_strag_next && now < g_strag_next) return g_strag_next;
+    for (int i = 0; i < g_nstrag; ) {
+        pid_t w = waitpid(g_strag[i].pid, NULL, WNOHANG);
+        if (w == g_strag[i].pid || (w < 0 && errno == ECHILD)) {
+            straggler_drop(i);
+            continue;
+        }
+        if (now >= g_strag[i].deadline) {
+            if (!g_strag[i].killed) {
+                log_warn("cgi: %s still running at its deadline, killed",
+                         g_strag[i].prog);
+                kill_cgi(g_strag[i].pid);
+                g_strag[i].killed = 1;
+                g_strag[i].deadline = now + 1000;
+            } else if (g_strag[i].killed == 1) {
+                log_err("cgi: %s (pid %d) does not exit after SIGKILL",
+                        g_strag[i].prog, (int)g_strag[i].pid);
+                g_strag[i].killed = 2;
+            }
+        }
+        /* killed ones are polled once a second until they are reaped */
+        int64_t at = g_strag[i].deadline > now ? g_strag[i].deadline
+                                               : now + 1000;
+        if (!next || at < next) next = at;
+        i++;
+    }
+    return g_strag_next = next;
+}
+
+/* idle time (no program of the current request exists): reap every
+ * exited child, including any that is not in the table */
+static void stragglers_sweep(void) {
+    pid_t w;
+    while ((w = waitpid(-1, NULL, WNOHANG)) > 0)
+        for (int i = 0; i < g_nstrag; i++)
+            if (g_strag[i].pid == w) {
+                straggler_drop(i);
+                break;
+            }
+}
+
 /* Handle one request from the httpd.  Returns -1 only when the channel
  * itself is unusable (EOF, protocol violation); a request that cannot
  * be served gets an empty response, which the httpd answers with 502. */
 static int cgi_run_one(Config *cfg, int cgi_fd) {
-    /* collect programs that outlived an earlier request */
-    while (waitpid(-1, NULL, WNOHANG) > 0) {}
     struct CgiReq h;
     if (read_all(cgi_fd, &h, sizeof(h)) < 0) return -1;
     if (h.method_len < 1 || h.method_len > 16 || h.host_len > 255 ||
@@ -1975,8 +2593,11 @@ static int cgi_run_one(Config *cfg, int cgi_fd) {
              strlen(path) == h.path_len && strlen(query) == h.query_len &&
              cgi_resolve(cfg, h.host_len ? host : NULL, scratch, &j) == 0;
     struct passwd *pw = ok ? getpwnam(j.user) : NULL;
-    if (ok && (!pw || pw->pw_uid == 0)) {
-        log_err("cgi: refusing to run %s as user '%s'", j.prog, j.user);
+    if (ok && (!pw || pw->pw_uid == 0 || pw->pw_gid == 0 ||
+               pw->pw_uid == cfg->httpd_uid)) {
+        /* checked at startup too; the account database may have changed */
+        log_err("cgi: refusing to run %s as user '%s' (missing, root, or "
+                "the httpd's own account)", j.prog, j.user);
         ok = 0;
     }
     if (!ok) {
@@ -2012,8 +2633,10 @@ static int cgi_run_one(Config *cfg, int cgi_fd) {
     free(req_uri);
 
     int ret = 0, ended = 0;
-    int inp[2] = { -1, -1 }, outp[2] = { -1, -1 };
-    if (pipe2(inp, O_CLOEXEC) < 0 || pipe2(outp, O_CLOEXEC) < 0) {
+    int inp[2] = { -1, -1 }, outp[2] = { -1, -1 }, errp[2] = { -1, -1 };
+    CgiStderr es = { .prog = j.prog };
+    if (pipe2(inp, O_CLOEXEC) < 0 || pipe2(outp, O_CLOEXEC) < 0 ||
+        pipe2(errp, O_CLOEXEC) < 0) {
         log_err("cgi: pipe for %s: %s", j.prog, strerror(errno));
         goto done;
     }
@@ -2030,24 +2653,30 @@ static int cgi_run_one(Config *cfg, int cgi_fd) {
                     j.user, j.prog, strerror(errno));
             _exit(126);
         }
+        /* stdin = request body, stdout = response, stderr = a pipe the
+         * broker logs (escaped, see CgiStderr).  Nothing else is passed
+         * on: not the channel to the httpd, and not the error log, which
+         * a program could otherwise fill with forged lines. */
         dup2(inp[0], 0);
         dup2(outp[1], 1);
-        /* the CGI program must not inherit the control channel back to
-         * the httpd (cgi_fd) or any other server fds.  Keep only the
-         * error log. */
-        for (int i = 3; i < 1024; i++)
-            if (i != g_errfd) close(i);
-        signal(SIGPIPE, SIG_DFL);
+        dup2(errp[1], 2);
+        close_fds_from(3);
+        signal(SIGPIPE, SIG_DFL);           /* SIG_IGN would survive exec */
+        signal(SIGHUP, SIG_DFL);
         signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
         execve(j.prog, (char *const[]){ j.prog, NULL }, env);
-        log_err("cgi: execve %s: %s", j.prog, strerror(errno));
+        dprintf(2, "cannot execute: %s\n", strerror(errno));
         _exit(127);
     }
     setpgid(pid, pid);
     close(inp[0]); inp[0] = -1;
     close(outp[1]); outp[1] = -1;
+    close(errp[1]); errp[1] = -1;
     fcntl(inp[1], F_SETFL, O_NONBLOCK);
     fcntl(outp[0], F_SETFL, O_NONBLOCK);
+    fcntl(errp[0], F_SETFL, O_NONBLOCK);
 
     /* feed the body and collect the output at the same time (a program
      * writing a lot before reading stdin must not deadlock), all within
@@ -2058,15 +2687,29 @@ static int cgi_run_one(Config *cfg, int cgi_fd) {
     static char buf[65536];
     int timed_out = 0;
     for (;;) {
-        int64_t rem = deadline - mono_ms();
+        int64_t now = mono_ms();
+        int64_t rem = deadline - now;
         if (rem <= 0) { timed_out = 1; break; }
-        struct pollfd p[2] = {
+        /* earlier programs that are still around keep their deadlines */
+        int64_t wake = stragglers_service();
+        if (wake && wake - now < rem) rem = wake > now ? wake - now : 0;
+        struct pollfd p[3] = {
             { outp[0], POLLIN, 0 },
             { inp[1], POLLOUT, 0 },          /* ignored once closed (-1) */
+            { errp[0], POLLIN, 0 },          /* ignored once closed (-1) */
         };
-        int r = poll(p, 2, (int)rem);
+        int r = poll(p, 3, (int)rem);
+        if (g_cgi_stop) { ret = -1; break; }    /* shutdown: kill it */
         if (r < 0) { if (errno == EINTR) continue; break; }
         if (r == 0) continue;
+        if (errp[0] >= 0 && (p[2].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t k = read(errp[0], buf, sizeof buf);
+            if (k > 0) cgi_stderr_feed(&es, buf, (size_t)k);
+            else if (k == 0 || (errno != EAGAIN && errno != EINTR)) {
+                close(errp[0]);
+                errp[0] = -1;
+            }
+        }
         if (inp[1] >= 0 && (p[1].revents & (POLLOUT | POLLERR | POLLHUP))) {
             ssize_t k = write(inp[1], body + w, h.body_len - w);
             if (k > 0) w += (size_t)k;
@@ -2085,7 +2728,16 @@ static int cgi_run_one(Config *cfg, int cgi_fd) {
         }
     }
     if (timed_out) log_warn("cgi: %s timed out after %d s", j.prog, j.timeout);
-    if (timed_out || ret < 0) kill_cgi(pid);
+    int killed = timed_out || ret < 0;
+    if (killed) kill_cgi(pid);
+    /* stderr written before the output ended; after this the pipe is
+     * closed, so a program that is still running cannot keep logging */
+    for (int n = 0; errp[0] >= 0 && n < 16; n++) {
+        ssize_t k = read(errp[0], buf, sizeof buf);
+        if (k <= 0) break;
+        cgi_stderr_feed(&es, buf, (size_t)k);
+    }
+    cgi_stderr_end(&es);
     /* the response is complete once stdout is closed: release the
      * client before reaping the process */
     if (ret == 0) {
@@ -2093,31 +2745,15 @@ static int cgi_run_one(Config *cfg, int cgi_fd) {
         if (cgi_frame(cgi_fd, NULL, 0) < 0) ret = -1;
     }
 
-    /* Reap.  A program still running at the deadline is killed, and
-     * the wait after a kill is bounded: a process that does not die
-     * (stuck in the kernel, or the kill was refused) must not stall the
-     * broker.  It is collected later by the sweep in cgi_run_one(). */
-    int killed = timed_out || ret < 0;
-    int64_t reap_deadline = killed ? mono_ms() + 1000 : deadline;
-    for (;;) {
-        int st;
-        pid_t wp = waitpid(pid, &st, WNOHANG);
-        if (wp == pid || (wp < 0 && errno != EINTR)) break;
-        int64_t now = mono_ms();
-        if (now >= reap_deadline) {
-            if (!killed) {
-                log_warn("cgi: %s still running after %d s, killed",
-                         j.prog, j.timeout);
-                kill_cgi(pid);
-                killed = 1;
-                reap_deadline = now + 1000;
-                continue;
-            }
-            log_err("cgi: %s (pid %d) does not exit after SIGKILL; not "
-                    "waiting for it", j.prog, (int)pid);
-            break;
-        }
-        poll(NULL, 0, 10);
+    /* Do not wait for the program here: the next request must not queue
+     * behind it.  If it has not exited yet it becomes a straggler and is
+     * killed at its deadline (or reaped after the kill above). */
+    {
+        pid_t wp;
+        do wp = waitpid(pid, NULL, WNOHANG); while (wp < 0 && errno == EINTR);
+        if (wp == 0)
+            straggler_add(pid, killed ? mono_ms() + 1000 : deadline, killed,
+                          j.prog);
     }
 
 done:
@@ -2125,15 +2761,47 @@ done:
     if (inp[1] >= 0) close(inp[1]);
     if (outp[0] >= 0) close(outp[0]);
     if (outp[1] >= 0) close(outp[1]);
+    if (errp[0] >= 0) close(errp[0]);
+    if (errp[1] >= 0) close(errp[1]);
     for (int i = 0; i < ne; i++) free(env[i]);
     free(body);
     if (ret == 0 && !ended && cgi_frame(cgi_fd, NULL, 0) < 0) ret = -1;
     return ret;
 }
 
+/* SIGTERM (shutdown): stop taking requests, kill every program that is
+ * still running -- the current one and the stragglers -- then exit.
+ * Installed without SA_RESTART so the broker's poll() calls return. */
+static void cgi_on_term(int sig) { (void)sig; g_cgi_stop = 1; }
+
 static void run_cgi(Config *cfg, int cgi_fd) {
-    signal(SIGTERM, SIG_DFL);
-    while (cgi_run_one(cfg, cgi_fd) == 0) {}
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = cgi_on_term;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    while (!g_cgi_stop) {
+        /* idle: wait for the next request while reaping stragglers and
+         * killing the ones that reach their deadline */
+        for (;;) {
+            if (g_cgi_stop) break;
+            stragglers_sweep();
+            int64_t wake = stragglers_service();
+            int wait = -1;
+            if (wake) {
+                int64_t d = wake - mono_ms();
+                wait = d <= 0 ? 0 : d > INT_MAX ? INT_MAX : (int)d;
+            }
+            struct pollfd pf = { cgi_fd, POLLIN, 0 };
+            int r = poll(&pf, 1, wait);
+            if (r > 0 || (r < 0 && errno != EINTR)) break;
+        }
+        if (g_cgi_stop || cgi_run_one(cfg, cgi_fd) < 0) break;
+    }
+    /* shutdown, or the httpd is gone: nobody will collect these
+     * programs' output */
+    for (int i = 0; i < g_nstrag; i++)
+        if (!g_strag[i].killed) kill_cgi(g_strag[i].pid);
 }
 
 /* =====================================================================
@@ -2321,19 +2989,35 @@ static void errorlog_init(Arena *a, const char *path, int explicit_flag) {
         return;
     }
     json_error_t err;
-    json_t *root = json_loads(js, 0, &err);
+    json_t *root = json_loads(js, JSON_REJECT_DUPLICATES, &err);
     if (!root) {
-        fprintf(stderr, "corehttpd: error-log config %s: %s\n", path, err.text);
+        fprintf(stderr, "corehttpd: error-log config %s: %s (logging to "
+                "stdout)\n", path, err.text);
         return;
     }
 
-    const char *level = j_str(root, "level");
-    if (level) {
-        if (!strcmp(level, "debug")) g_errlevel = 0;
-        else if (!strcmp(level, "info")) g_errlevel = 1;
-        else if (!strcmp(level, "warning")) g_errlevel = 2;
-        else if (!strcmp(level, "error")) g_errlevel = 3;
+    /* same strictness as the main config: a mistake is reported, and the
+     * file is treated as broken (stdout logging), not half-applied */
+    static const char *const keys[] = { "file", "owner", "mode", "level",
+                                        NULL };
+    static const char *const strs[] = { "file", "owner", "level", NULL };
+    char where[600];
+    snprintf(where, sizeof where, "error-log config %s", path);
+    const char *level = json_is_object(root) ? j_str(root, "level") : NULL;
+    int lv = !level ? 1 : !strcmp(level, "debug") ? 0 :
+             !strcmp(level, "info") ? 1 : !strcmp(level, "warning") ? 2 :
+             !strcmp(level, "error") ? 3 : -1;
+    if (!json_is_object(root) || check_keys(root, keys, where) < 0 ||
+        check_strs(root, strs, where) < 0 ||
+        check_mode(root, "mode", where) < 0 || lv < 0) {
+        if (lv < 0)
+            fprintf(stderr, "config: %s: \"level\" must be debug, info, "
+                    "warning or error\n", where);
+        fprintf(stderr, "corehttpd: ignoring %s (logging to stdout)\n", path);
+        json_decref(root);
+        return;
     }
+    g_errlevel = lv;
 
     const char *file = j_str(root, "file");
     if (file) {
@@ -2440,6 +3124,86 @@ static void on_sig(int sig) {
     errno = e;
 }
 
+/* In a freshly forked child: the master's handler and self-pipe are not
+ * the child's business (the inherited handler would write into whatever
+ * file now has the pipe's descriptor number).  SIGHUP and SIGINT are
+ * ignored: "pkill -HUP corehttpd" must reach only the master, which
+ * restarts everything, and the master stops the children in order. */
+static sigset_t g_master_sigs;      /* blocked by the master around fork */
+static void child_signals(void) {
+    g_sigpipe_w = -1;
+    signal(SIGCHLD, SIG_DFL);
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTERM, SIG_DFL);       /* replaced by run_httpd / run_cgi */
+    /* a SIGTERM sent before this point was held back (fork happens with
+     * these signals blocked) and is delivered now, to SIG_DFL -- not
+     * swallowed by the master's handler */
+    sigprocmask(SIG_UNBLOCK, &g_master_sigs, NULL);
+}
+
+/* stop a child: SIGTERM, then SIGKILL if it is still there after 5 s */
+static void stop_child(pid_t pid) {
+    if (pid <= 0) return;
+    kill(pid, SIGTERM);
+    for (int i = 0; i < 500; i++) {
+        if (waitpid(pid, NULL, WNOHANG) != 0) return;
+        poll(NULL, 0, 10);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+}
+
+static const char *exit_desc(int st, char *buf, size_t n) {
+    if (WIFEXITED(st))
+        snprintf(buf, n, "exit status %d", WEXITSTATUS(st));
+    else if (WIFSIGNALED(st))
+        snprintf(buf, n, "killed by signal %d", WTERMSIG(st));
+    else
+        snprintf(buf, n, "status 0x%x", (unsigned)st);
+    return buf;
+}
+
+/* SIGHUP: is the configuration on disk usable?  Loaded into a scratch
+ * arena exactly as at startup (certificates and keys included), then
+ * wiped.  A broken file must not take down a running server. */
+static int config_check(const char *path) {
+    Arena a;
+    a.size = 10u << 20;
+    a.used = 0;
+    a.base = mmap(NULL, a.size, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (a.base == MAP_FAILED) return 0;
+    int ok = config_load(&a, path) != NULL;
+    memset(a.base, 0, a.used);              /* private keys */
+    munmap(a.base, a.size);
+    return ok;
+}
+
+/* Replace this process by a fresh corehttpd with the same arguments:
+ * configuration, certificates, ports and children are all set up anew.
+ * Used for SIGHUP and, in daemon mode, to recover from a dead child. */
+static char **g_argv;
+static void reexec_self(void) {
+    /* exec the binary by its real path, not "/proc/self/exe": the
+     * process name comes from that path, and "pkill -x corehttpd" or
+     * "pidof corehttpd" must still find the restarted server */
+    char path[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
+    close_fds_from(3);              /* the new process opens its own */
+    g_errfd = -1;                   /* closed: log to stdout from here */
+    if (n > 0) {
+        static const char del[] = " (deleted)";   /* binary replaced */
+        size_t dl = sizeof del - 1;
+        path[n] = 0;
+        if ((size_t)n > dl && !strcmp(path + n - dl, del)) path[n - dl] = 0;
+        execv(path, g_argv);
+    }
+    execv(g_argv[0], g_argv);
+    log_err("cannot restart %s: %s", g_argv[0], strerror(errno));
+    exit(1);
+}
+
 static void usage(FILE *out) {
     fprintf(out,
         "Usage: corehttpd [OPTIONS] [CONFIG]\n"
@@ -2467,6 +3231,13 @@ static void usage(FILE *out) {
         "Signals:\n"
         "  SIGTERM, SIGINT     graceful shutdown: let the current request\n"
         "                      finish, stop the CGI broker, exit\n"
+        "  SIGHUP              graceful restart with the configuration and\n"
+        "                      certificates on disk (refused, keeping the\n"
+        "                      running server, if they do not load)\n"
+        "\n"
+        "If the httpd or the CGI broker dies, the master stops the other\n"
+        "one and exits with status 1, so a service manager can restart\n"
+        "it; with --daemonize it restarts itself instead.\n"
         "\n"
         "Examples:\n"
         "  corehttpd\n"
@@ -2476,6 +3247,7 @@ static void usage(FILE *out) {
 }
 
 int main(int argc, char **argv) {
+    g_argv = argv;                     /* for restarts (reexec_self) */
     const char *cfgpath = "/etc/corehttpd/config.jsonc";
     const char *errcfg = "/etc/corehttpd/errorlog.jsonc";
     int daemon = 0;
@@ -2512,6 +3284,14 @@ int main(int argc, char **argv) {
     arena_init(&master_arena, 10u << 20);
 
     errorlog_init(&master_arena, errcfg, errcfg_explicit);
+    /* no mirroring when stdout already is the error log (a daemon that
+     * restarted itself, or stdout redirected there): lines would double */
+    if (g_errfd >= 0) {
+        struct stat so, se;
+        if (fstat(1, &so) == 0 && fstat(g_errfd, &se) == 0 &&
+            so.st_dev == se.st_dev && so.st_ino == se.st_ino)
+            g_mirror = 0;
+    }
     log_info("corehttpd starting, config %s", cfgpath);
 
     Config *cfg = config_load(&master_arena, cfgpath);
@@ -2557,27 +3337,47 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* self-pipe so signals wake the master out of poll() */
+    /* self-pipe: the signal handler only writes the signal number here;
+     * the loop below does the work */
     int sigpipe[2];
-    if (pipe(sigpipe) < 0) { log_err("pipe: %s", strerror(errno)); return 1; }
-    g_sigpipe_w = sigpipe[1];
-    {
-        int fl = fcntl(sigpipe[0], F_GETFL, 0);
-        if (fl >= 0) fcntl(sigpipe[0], F_SETFL, fl | O_NONBLOCK);
+    if (pipe2(sigpipe, O_NONBLOCK | O_CLOEXEC) < 0) {
+        log_err("pipe: %s", strerror(errno));
+        return 1;
     }
+    g_sigpipe_w = sigpipe[1];
     if (log_pair[0] >= 0) {
         int fl = fcntl(log_pair[0], F_GETFL, 0);
         if (fl >= 0) fcntl(log_pair[0], F_SETFL, fl | O_NONBLOCK);
     }
-    struct sigaction sa = {0};
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_sig;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    sa.sa_flags = SA_NOCLDSTOP;
+    sigaction(SIGCHLD, &sa, NULL);
 
-    /* cgi child */
+    /* the children are forked with these signals blocked and unblock
+     * them once their own dispositions are set (child_signals); the
+     * master unblocks them after both forks */
+    sigemptyset(&g_master_sigs);
+    sigaddset(&g_master_sigs, SIGTERM);
+    sigaddset(&g_master_sigs, SIGINT);
+    sigaddset(&g_master_sigs, SIGHUP);
+    sigaddset(&g_master_sigs, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &g_master_sigs, NULL);
+
+    /* cgi child.  A failed fork must stop here: a pid of -1 would later
+     * turn kill(pid, SIGTERM) into a signal to every process. */
     pid_t cgi_pid = fork();
+    if (cgi_pid < 0) {
+        log_err("fork (CGI broker): %s", strerror(errno));
+        return 1;
+    }
     if (cgi_pid == 0) {
+        child_signals();
         close(srv80); close(srv443);
         close(cgi_pair[0]);
         if (log_pair[0] >= 0) close(log_pair[0]);
@@ -2592,7 +3392,13 @@ int main(int argc, char **argv) {
 
     /* httpd child */
     pid_t httpd_pid = fork();
+    if (httpd_pid < 0) {
+        log_err("fork (httpd): %s", strerror(errno));
+        stop_child(cgi_pid);
+        return 1;
+    }
     if (httpd_pid == 0) {
+        child_signals();
         drop_to(cfg->httpd_user);
         if (log_pair[0] >= 0) close(log_pair[0]);
         close(sigpipe[0]); close(sigpipe[1]);
@@ -2616,14 +3422,24 @@ int main(int argc, char **argv) {
      * them so only the unprivileged httpd process holds ports 80/443. */
     close(srv80);
     close(srv443);
-    /* note: sigpipe[1] stays open in the master — the signal handler
-     * writes to it to wake the poll loop */
+    sigprocmask(SIG_UNBLOCK, &g_master_sigs, NULL);
     log_info("master running (httpd pid %d, cgi pid %d)",
              (int)httpd_pid, (int)cgi_pid);
 
-    /* master: write access-log lines to disk, react to signals */
-    int stopping = 0;
-    for (;;) {
+    /* master: write access-log lines, react to signals, watch both
+     * children (SIGCHLD, whatever the logging setup).  A child that dies
+     * on its own is a failure: the other one is stopped and the master
+     * exits with status 1 for the service manager to restart it, or
+     * restarts itself in daemon mode, where there is none.  The httpd is
+     * always stopped first, the broker after it (the request the httpd
+     * finishes may need the broker). */
+    int64_t started = mono_ms();
+    int stopping = 0;          /* SIGTERM/SIGINT */
+    int reloading = 0;         /* SIGHUP with a usable configuration */
+    int failed = 0;            /* a child died on its own */
+    int httpd_up = 1, cgi_up = 1, cgi_term = 0;
+    int64_t httpd_kill_at = 0, cgi_kill_at = 0;
+    while (httpd_up || cgi_up) {
         struct pollfd pfd[2];
         nfds_t nfds = 0;
         pfd[nfds].fd = sigpipe[0]; pfd[nfds].events = POLLIN; nfds++;
@@ -2632,47 +3448,119 @@ int main(int argc, char **argv) {
             pfd[nfds].events = POLLIN;
             nfds++;
         }
-
         int pr = poll(pfd, nfds, 1000);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
+        if (pr < 0 && errno != EINTR) {
             log_err("poll: %s", strerror(errno));
-            break;
+            poll(NULL, 0, 100);
+            continue;
         }
 
-        if (pfd[0].revents & POLLIN) {
-            int sig = 0;
-            while (read(sigpipe[0], &sig, sizeof sig) == (ssize_t)sizeof sig) {}
-            if (!stopping) {
-                stopping = 1;
-                log_info("received signal %d, shutting down", sig);
-                kill(httpd_pid, SIGTERM);
+        if (pr > 0 && (pfd[0].revents & POLLIN)) {
+            int sig;
+            while (read(sigpipe[0], &sig, sizeof sig) == (ssize_t)sizeof sig) {
+                if (sig == SIGCHLD) continue;          /* reaped below */
+                if (sig == SIGHUP) {
+                    if (stopping || reloading || failed) continue;
+                    if (!config_check(cfgpath)) {
+                        log_err("reload: %s does not load; keeping the "
+                                "running configuration", cfgpath);
+                        continue;
+                    }
+                    log_info("reload: restarting with the new configuration");
+                    reloading = 1;
+                    if (httpd_up) kill(httpd_pid, SIGTERM);
+                    continue;
+                }
+                if (!stopping) {                       /* SIGTERM, SIGINT */
+                    stopping = 1;
+                    log_info("received signal %d, shutting down", sig);
+                    if (httpd_up) kill(httpd_pid, SIGTERM);
+                }
             }
         }
 
         if (nfds > 1 && (pfd[1].revents & POLLIN))
             drain_log_lines(log_pair[0], access_fd);
-        if (nfds > 1 && (pfd[1].revents & (POLLHUP | POLLERR))) {
-            if (!stopping) {
-                stopping = 1;
-                log_warn("httpd exited unexpectedly");
-                kill(httpd_pid, SIGTERM);
+        else if (nfds > 1 && (pfd[1].revents & (POLLHUP | POLLERR))) {
+            close(log_pair[0]);        /* the httpd is gone */
+            log_pair[0] = -1;
+        }
+
+        int st;
+        pid_t w;
+        while ((w = waitpid(-1, &st, WNOHANG)) > 0) {
+            char why[48];
+            if (w == httpd_pid) {
+                httpd_up = 0;
+                if (!stopping && !reloading && !failed) {
+                    failed = 1;
+                    log_err("httpd exited unexpectedly (%s)",
+                            exit_desc(st, why, sizeof why));
+                }
+            } else if (w == cgi_pid) {
+                cgi_up = 0;
+                if (!stopping && !reloading && !failed) {
+                    failed = 1;
+                    log_err("CGI broker exited unexpectedly (%s)",
+                            exit_desc(st, why, sizeof why));
+                    if (httpd_up) kill(httpd_pid, SIGTERM);
+                }
             }
         }
 
-        if (stopping) {
-            int st;
-            if (waitpid(httpd_pid, &st, WNOHANG) == httpd_pid) {
-                if (log_pair[0] >= 0)
-                    drain_log_lines(log_pair[0], access_fd);
-                break;
-            }
+        int64_t now = mono_ms();
+        if (failed && httpd_up && !httpd_kill_at)
+            httpd_kill_at = now + 60000;   /* failing: do not wait forever */
+        if (httpd_kill_at && httpd_up && now >= httpd_kill_at) {
+            log_err("httpd does not stop; killing it");
+            kill(httpd_pid, SIGKILL);
+            httpd_kill_at = 0;
+        }
+        if (!httpd_up && cgi_up && !cgi_term) {
+            kill(cgi_pid, SIGTERM);
+            cgi_term = 1;
+            cgi_kill_at = now + 10000;
+        }
+        if (cgi_kill_at && cgi_up && now >= cgi_kill_at) {
+            log_err("CGI broker does not stop; killing it");
+            kill(cgi_pid, SIGKILL);
+            cgi_kill_at = 0;
         }
     }
+    if (log_pair[0] >= 0) drain_log_lines(log_pair[0], access_fd);
 
-    kill(cgi_pid, SIGTERM);
-    waitpid(cgi_pid, NULL, 0);
-    if (access_fd > 2) close(access_fd);
-    log_info("shutdown complete");
-    return 0;
+    if (stopping) {
+        log_info("shutdown complete");
+        return 0;
+    }
+    if (reloading) reexec_self();                      /* does not return */
+
+    /* a child failed */
+    if (!daemon) {
+        log_err("exiting with status 1 so the service manager restarts "
+                "corehttpd");
+        return 1;
+    }
+    /* daemon mode: no service manager, so restart ourselves -- after a
+     * pause, longer when the last start failed quickly (crash loop) */
+    int pause_ms = mono_ms() - started < 60000 ? 10000 : 1000;
+    log_err("restarting in %d s", pause_ms / 1000);
+    int64_t until = mono_ms() + pause_ms;
+    for (;;) {
+        int64_t rem = until - mono_ms();
+        if (rem <= 0) break;
+        struct pollfd pf = { sigpipe[0], POLLIN, 0 };
+        if (poll(&pf, 1, (int)rem) <= 0) continue;
+        int sig, now_restart = 0;
+        while (read(sigpipe[0], &sig, sizeof sig) == (ssize_t)sizeof sig) {
+            if (sig == SIGTERM || sig == SIGINT) {
+                log_info("received signal %d, not restarting", sig);
+                return 0;
+            }
+            if (sig == SIGHUP) now_restart = 1;
+        }
+        if (now_restart) break;
+    }
+    reexec_self();
+    return 1;
 }

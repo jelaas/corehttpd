@@ -2,9 +2,11 @@
 #define COREHTTPD_H
 
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <time.h>
 
@@ -62,6 +64,8 @@ struct TlsKey;   /* from tls.c */
 
 typedef struct Config {
     const char *httpd_user;
+    uid_t       httpd_uid;               /* resolved at load; no CGI user
+                                            may share it */
     const char *cgi_user;                /* fallback user for CGI entries */
     const char *cert_file;
     const char *key_file;
@@ -137,6 +141,49 @@ static inline int io_wait(int fd, int64_t deadline_ms, int idle_ms,
     }
 }
 
+/* Deadline for a write, re-evaluated while it waits (absolute mono_ms).
+ * A paced response's deadline moves forward as the peer acknowledges
+ * data, so it is a function rather than a number. */
+typedef int64_t (*io_deadline_fn)(void *arg);
+
+static inline int64_t io_fixed_deadline(void *arg) {
+    return *(const int64_t *)arg;
+}
+
+/* Write all of buf to a socket before the deadline.  The writes are
+ * non-blocking and the waits use poll(), so a peer that stops reading
+ * cannot hold a write past the deadline (a blocking write with
+ * SO_SNDTIMEO restarts its timeout after every partial write).  The
+ * deadline is asked again at least once a second while waiting.
+ * Returns 0, or -1 with errno set (ETIMEDOUT when the deadline passed). */
+static inline int io_write_all_fn(int fd, const void *buf, size_t n,
+                                  io_deadline_fn deadline, void *arg) {
+    const unsigned char *p = buf;
+    while (n) {
+        ssize_t w = send(fd, p, n, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (w > 0) {
+            p += w;
+            n -= (size_t)w;
+            continue;
+        }
+        if (w == 0) { errno = EIO; return -1; }
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+        int64_t wait = deadline(arg) - mono_ms();
+        if (wait <= 0) { errno = ETIMEDOUT; return -1; }
+        if (wait > 1000) wait = 1000;
+        struct pollfd pf = { fd, POLLOUT, 0 };
+        int r = poll(&pf, 1, (int)wait);
+        if (r < 0 && errno != EINTR) return -1;
+    }
+    return 0;
+}
+
+static inline int io_write_all(int fd, const void *buf, size_t n,
+                               int64_t deadline_ms) {
+    return io_write_all_fn(fd, buf, n, io_fixed_deadline, &deadline_ms);
+}
+
 /* ---------- http ---------- */
 typedef struct TlsConn TlsConn;   /* from tls.c */
 
@@ -149,7 +196,11 @@ typedef struct {
     char        *authorization;
     long         content_length;
     int          keep_alive;
-    char        *body; size_t body_len;
+    char        *body; size_t body_len;   /* set by http_read_body only */
+    /* bytes that arrived after the header block: the start of the body,
+     * then (TLS) pipelined requests */
+    char        *pre; size_t pre_len;
+    int          body_done;   /* body read or skipped: stream is in sync */
 } HttpRequest;
 
 /* unified I/O endpoint: plain fd or a TLS connection */
@@ -157,15 +208,23 @@ typedef struct Conn {
     int fd; TlsConn *tls; uint64_t nbytes;
     int pre_fd[2];          /* listening sockets (idle preemption) */
     int64_t last_rx;        /* mono_ms of the last received bytes */
+    /* response pacing (send_all): after send_grace seconds a response
+     * must keep MIN_TRANSFER_RATE on average, counted on bytes actually
+     * delivered; wcap is an optional absolute limit (0 = none) */
+    int      send_grace;
+    int64_t  wstart, wcap;
+    uint64_t wbase;         /* nbytes when the current response started */
+    int      write_failed;  /* a write failed or timed out: abort */
+    int      linger;        /* request body left unread: drain on close */
 } Conn;
 
-/* returns 0 on success, -1 on I/O error/timeout (close silently), or an
- * HTTP status code (400, 413, 431, 501) for a malformed request */
-int  http_read_request(Arena *, Conn *, HttpRequest *, int hdr_timeout,
-                       int body_timeout);
-int  http_send_simple(Conn *, int code, const char *reason,
-                      const char *extra_hdrs, const char *body,
-                      size_t body_len, int head_only);
+/* Reads the request line and headers only.  Returns 0 on success, -1 on
+ * I/O error/timeout (close silently), or an HTTP status code (400, 431,
+ * 501, 505) for a malformed request.  The body is not read here. */
+int  http_read_request(Arena *, Conn *, HttpRequest *, int hdr_timeout);
+/* Reads the request body (only for requests that use it, after routing
+ * and authentication).  Returns 0, -1 on I/O error/timeout, or 413. */
+int  http_read_body(Arena *, Conn *, HttpRequest *, int grace_s);
 
 /* ---------- tls ---------- */
 typedef struct TlsConn TlsConn;
@@ -193,7 +252,9 @@ TlsConn *tls_server_handshake(Arena *, int fd, const TlsKey *defkey,
                               tls_pick_key_fn pick, void *arg, int timeout,
                               const int pre_fd[2]);
 ssize_t  tls_read (TlsConn *, void *, size_t);
-ssize_t  tls_write(TlsConn *, const void *, size_t);
+/* encrypts and sends all of buf before deadline(arg) (see io_write_all_fn);
+ * after a failure the connection is unusable for writing */
+ssize_t  tls_write(TlsConn *, const void *, size_t, io_deadline_fn, void *);
 int      tls_pending(TlsConn *);
 void     tls_unread(TlsConn *, const void *, size_t);
 void     tls_close(TlsConn *);

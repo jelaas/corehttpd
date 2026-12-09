@@ -81,9 +81,22 @@ The server consists of three processes:
    the listening sockets, so only the unprivileged httpd process holds
    ports 80/443. On `SIGTERM`/`SIGINT` it forwards the signal to the
    httpd process, waits for the in-flight request to finish, then
-   terminates the CGI broker and exits.
+   terminates the CGI broker (which kills any CGI program still
+   running) and exits with status 0.
+   - **SIGHUP**: graceful restart. The master first loads the
+     configuration and certificates on disk as a check. If that fails, it
+     logs the error and keeps running unchanged. Otherwise it stops both
+     children as above and replaces itself with a fresh corehttpd, same
+     arguments and same PID in the foreground.
+   - **Child failure**: the master watches both children. If either dies
+     on its own (crash, out of memory, killed), it stops the other one and
+     exits with **status 1**, so the service manager restarts the
+     instance. With `--daemonize`, where there is no service manager, it
+     restarts itself instead, after 1 s, or 10 s if it had been running
+     for less than a minute.
 2. **httpd** — handles all HTTP/HTTPS requests. Drops privileges to the
-   configured `httpd_user`. Does not fork per request.
+   configured `httpd_user`, which must not be root and must not be the
+   account of any CGI program. Does not fork per request.
 3. **cgi broker** — started privileged (root) so it can switch to the
    configured per-program CGI user with `setuid`/`setgid`. The httpd process
    talks to it over a socket pair created by the master.
@@ -103,7 +116,9 @@ Use the daemonize flag from an init script or `rc.local`:
 The process double-forks into the background; the starting process
 exits with status 0 once the master is up (config, TLS key and log
 files are loaded and validated *before* detaching, so configuration
-errors are still visible on the terminal). `SIGTERM` stops it.
+errors are still visible on the terminal). `SIGTERM` stops it, `SIGHUP`
+reloads it (`pkill -HUP -x corehttpd`). If its httpd or CGI broker
+dies, it restarts itself (see above), so no supervisor is needed.
 
 Note: with `--daemonize` the process changes its working directory to
 `/`, so use **absolute paths** in the configuration (cert/key files,
@@ -126,11 +141,17 @@ After=network.target
 
 [Service]
 ExecStart=/usr/local/sbin/corehttpd /etc/corehttpd/config.jsonc
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+`Restart=on-failure` brings an instance back when its httpd or CGI
+broker dies: the master then exits with status 1. `SIGTERM`
+(`systemctl stop`) exits with 0 and is not restarted. Load new
+certificates with `systemctl reload 'corehttpd@*'`.
 
 Start e.g. four instances (each runs its own master, httpd and CGI
 broker processes):
@@ -150,12 +171,26 @@ foreground, and systemd forwards stdout to the journal
 ## Configuration
 
 The configuration file is **JSONC** — JSON with C-style comments
-(`// …`, `/* … */`). A full example:
+(`// …`, `/* … */`).
+
+It is checked strictly, so that a typo can never silently drop a
+restriction. Startup is refused, with a message naming the place, for:
+- an unknown key (`"ip_alow"`, `"Auth"`);
+- a value of the wrong type (a `"subdirs"` object instead of an array,
+  `"deny": "true"`);
+- a number out of range (timeouts 1–86400 s, `arena_size` 1 MiB–1 GiB);
+- a key given twice in one object;
+- a missing or empty `sites` list.
+
+A full example:
 
 ```jsonc
 {
-  // Users for the helper processes.
-  "httpd_user": "nobody",      // httpd drops to this user (default: nobody)
+  // Users for the helper processes.  Neither may be root, and no CGI
+  // user may be the httpd's account: a CGI program could otherwise
+  // signal or stop the httpd.  A dedicated httpd account is best
+  // (useradd --system --no-create-home --shell /usr/sbin/nologin corehttpd).
+  "httpd_user": "corehttpd",   // httpd drops to this user (default: nobody)
   "cgi_user": "nobody",        // default user for CGI programs (default: nobody)
 
   // TLS material. Read once by the master; the httpd process never
@@ -190,7 +225,7 @@ The configuration file is **JSONC** — JSON with C-style comments
   // them (see below).
   "defaults": {
     "header_timeout": 10,     // reading the request line + headers
-    "body_timeout": 30,       // reading the request body
+    "body_timeout": 30,       // allowance per request body / response
     "keepalive_timeout": 60,  // reserved for the next request
     "cgi_timeout": 30         // a CGI program's total run time
   },
@@ -240,7 +275,7 @@ The configuration file is **JSONC** — JSON with C-style comments
         {
           "name": "admin",
           "auth": { "user": "admin", "pass": "hunter2" },
-          "ip_allow": ["10.0.0.0/8"],
+          "ip_allow": ["192.168.1.0/24"],   // narrows the site's list
           "cgi": [
             { "name": "backup.cgi", "user": "backup" }
           ]
@@ -255,8 +290,8 @@ The configuration file is **JSONC** — JSON with C-style comments
 
 | Key                | Meaning                                             | Default               |
 |--------------------|-----------------------------------------------------|-----------------------|
-| `httpd_user`       | user the httpd process runs as                     | `nobody`              |
-| `cgi_user`         | fallback user for CGI programs                     | `nobody`              |
+| `httpd_user`       | user the httpd process runs as (not root; a warning is logged for `nobody`, which other services share) | `nobody` |
+| `cgi_user`         | fallback user for CGI programs (not root, not `httpd_user`'s account) | `nobody` |
 | `cert_file`        | PEM certificate chain (or single DER); the default cert | —               |
 | `key_file`         | PEM/DER EC private key (P-256, SEC1 or PKCS#8)     | —                     |
 | `letsencrypt_root` | where ACME challenge files are read from           | `/var/www/letsencrypt`|
@@ -265,7 +300,7 @@ The configuration file is **JSONC** — JSON with C-style comments
 | `access_log`       | access log file (absent = no access log)           | —                     |
 | `access_log_owner` | owner of the access log file (`user[:group]`)      | `root`                |
 | `access_log_mode`  | mode of the access log file (octal string)         | `0640`                |
-| `arena_size`       | request arena size (bytes)                         | 32 MB                 |
+| `arena_size`       | request arena size (bytes, 1 MiB to 1 GiB)         | 32 MB                 |
 | `defaults`         | global timeouts (see below)                        | 10 / 30 / 60 seconds  |
 | `sites`            | array of virtual hosts                             | —                     |
 
@@ -353,12 +388,21 @@ when reading a request:
 - `header_timeout` is the time for the **whole** TLS handshake and for
   the whole request line + headers — not per read, so a client that
   trickles bytes is cut off.
-- `body_timeout` plus 1 second per 32 KB is the time for the whole
-  request body; the same allowance applies to sending a static file. A
-  single write to a client that stops reading fails after
-  `body_timeout`.
+- `body_timeout` is the allowance for a request body and for each
+  response. After it, the transfer must keep an average of at least
+  32 KB/s, counted on the bytes the client has actually sent, or
+  acknowledged when we send. A client that trickles or reads slowly is
+  therefore cut off after about `body_timeout` seconds, whatever the
+  announced `Content-Length` or the size of the file. No write to the
+  client can block past that point.
 - `cgi_timeout` (per directory) limits a CGI program's run time; it is
   then killed.
+
+A request body is read only for a CGI program, and only after the
+request has passed `deny`, `ip_allow` and authentication. For any other
+target, a body that arrives together with the request headers is
+ignored. A body still on its way is never read: the response (`413`
+for a file) closes the connection.
 
 Because a process handles one connection at a time, a connection that
 has sent nothing for 2 seconds is dropped as soon as another client is
@@ -384,6 +428,14 @@ The longest matching name wins, so `"gen.cgi/x/y"` runs `gen.cgi` with
 `PATH_INFO`, …) and its stdin is the request body (at most 16 MB;
 larger bodies get `413`).
 
+A CGI entry is looked up only in the directory where the request ends
+up. So `"name": "tools/run.cgi"` cannot work if the same directory also
+has a subdir entry matching `tools` (literal or glob): requests for
+`tools/…` go to that subdir and its settings. Such a configuration is
+refused at startup. List the program in that subdir's own `cgi` as
+`"run.cgi"` instead. Names with empty, `.` or `..` components are refused
+as well, because no request can match them.
+
 Output: the program writes CGI headers (`Content-Type:`, `Status: 404
 Not Found`, `Location:` …), a blank line, then the body; corehttpd turns
 the headers into an HTTP/1.1 response. Output that starts with
@@ -394,11 +446,26 @@ so the connection is closed after it.
 The broker runs as root so it can switch users. It does not trust the
 httpd: the httpd only passes on the requested URL, and the broker
 resolves the program and user from its own copy of the configuration,
-so it only ever starts configured programs. CGI users must exist and
-must not be root (checked at startup and again per request). The
-program runs in its own process group, is fed its input and drained of
-its output concurrently, and is killed (with its children) when it
-exceeds `cgi_timeout`.
+so it only ever starts configured programs. CGI users must exist, must
+not be root (uid or primary group 0), and must not be the
+`httpd_user`'s account. This is checked at startup, which refuses
+such a configuration, and again per request. The program runs in its
+own process group, is fed its input and drained of its output
+concurrently, and is killed (with its children) when it exceeds
+`cgi_timeout`.
+
+A program gets only stdin (the body), stdout (the response) and stderr,
+and no other descriptor of the server. Its stderr is read by the broker
+and written to the error log line by line, as warnings prefixed with the
+program's path and with control characters escaped, at most 8 KB per
+request. A program cannot forge or flood error-log lines. Output written
+after the response has ended is not collected.
+
+The client receives the output at its own pace (see "Timeouts"), for at
+most `cgi_timeout` + 5 seconds. A client that reads slowly only loses
+its own response; it cannot stall the broker. A program that closes its
+output but keeps running does not delay the next request either; it
+is killed when its `cgi_timeout` runs out.
 
 ## Logging
 
@@ -462,14 +529,19 @@ Pass it with `-e` / `--error-log-config` (default:
 `/etc/corehttpd/errorlog.jsonc`). If the file is missing or cannot be
 parsed, corehttpd logs to **stdout** only and continues — except when
 the file was requested explicitly, in which case a note is printed.
+A file with a mistake in it (an unknown key, a wrong type, a `level`
+other than the four above) is reported and ignored the same way: it is
+never half-applied.
 Under systemd, stdout ends up in the journal, so no error-log file is
 needed at all.
 
 The master opens the error log and **all three processes** (master,
 httpd, CGI broker) write to it directly through an inherited
 descriptor with `O_APPEND`, so concurrent writers never interleave
-lines. Typical messages: startup and shutdown, TLS handshake failures,
-CGI `setuid`/`exec` failures, bind errors. In the foreground, messages
+lines. CGI programs do not get that descriptor; the broker logs their
+stderr for them (see "CGI"). Typical messages: startup and shutdown,
+TLS handshake failures, CGI `setuid`/`exec` failures and stderr, bind
+errors, a child that died (`httpd exited unexpectedly …`), reloads. In the foreground, messages
 are mirrored to stdout (the terminal / the systemd journal); with
 `--daemonize`, stdout is redirected into the error log (so *all*
 output lands there — configure an error log when daemonizing).
@@ -593,8 +665,11 @@ in-process (same ECDSA P-256 code as tls.c).
    and writes it (mode 0644) plus a fresh P-256 private key (mode
    0600). The key format is SEC1 PEM, which corehttpd loads directly.
 
-3. Restart corehttpd to load the new certificates:
-   `kill $(pidof corehttpd)` (or `systemctl restart corehttpd@1`).
+3. Reload corehttpd to load the new certificates:
+   `pkill -HUP -x corehttpd` (or `systemctl reload 'corehttpd@*'`).
+   This is a graceful restart. If the new files do not load, the running
+   server keeps its current certificates and logs why. Do not use a plain
+   `kill`: that stops the server.
 
 ### Renewing
 
@@ -603,9 +678,13 @@ than `--renew-days` (default: 30) days are skipped; everything else is
 re-issued. This makes the tool cron-friendly:
 
 ```cron
-17 3 * * * root /usr/local/sbin/corehttpd-acme
-30 3 * * * root pkill -x corehttpd || true
+17 3 * * * root /usr/local/sbin/corehttpd-acme && pkill -HUP -x corehttpd
 ```
+
+The reload runs only after a successful renewal run, and it is graceful.
+If the new certificate files do not load (for example after an
+interrupted run), the server keeps running with the previous ones and
+logs the reason.
 
 ### Options
 
@@ -711,8 +790,9 @@ certificates must still be ECDSA P-256 for corehttpd.
   instead, so Let's Encrypt HTTP-01 validation works.
 - **Port 443** handles the full pipeline: host selection, IP allow-list,
   authentication, CGI dispatch, then static files. `HEAD` is handled like
-  `GET` without the body; `POST` reaches CGI programs (a `POST` to a
-  static path serves the file).
+  `GET` without the body; `POST` reaches CGI programs. A `POST` to a
+  static path serves the file if its body arrives with the headers;
+  otherwise it gets `413` (see "Timeouts").
 - Directory requests serve `<dir>/index.html`; there is no directory
   listing.
 - Requests are parsed strictly: exactly one `Host` header is required,
@@ -751,7 +831,10 @@ certificates must still be ECDSA P-256 for corehttpd.
   text — protect it (`chmod 600`).
 - The httpd process runs unprivileged; the only privileged operations
   (binding low ports, reading the private key, switching CGI users) live
-  in the master and the CGI broker.
+  in the master and the CGI broker. Startup is refused if `httpd_user`
+  is root or shares its account with a CGI user: a CGI program running
+  as the httpd's user could signal or stop it. Prefer a dedicated
+  `httpd_user` over `nobody`, which other services often share.
 - `corehttpd-acme` keeps an ACME account key (mode 0600; location:
   `--account-key`, else `acme_account_key` in the config, else
   `acme-account.pem` next to the config). It identifies your ACME
@@ -761,11 +844,12 @@ certificates must still be ECDSA P-256 for corehttpd.
 
 - IPv4 only.
 - One connection at a time per process; scale by running more
-  instances (`SO_REUSEPORT` allows them to share ports 80/443). Total
-  deadlines and idle-connection preemption (see "Timeouts") limit how
-  long one slow or silent client can hold a process, but a client that
-  keeps sending slowly can still occupy it for up to the timeouts, so
-  run several instances on exposed servers.
+  instances (`SO_REUSEPORT` allows them to share ports 80/443).
+  Deadlines, pacing and idle-connection preemption (see "Timeouts")
+  limit how long one client can hold a process: about `header_timeout`
+  for the request headers and `body_timeout` per body or response. Only
+  a client that keeps transferring at 32 KB/s or more holds it longer.
+  So run several instances on exposed servers.
 - TLS 1.3 only; clients limited to TLS ≤ 1.2 cannot connect.
 - ECDSA P-256 certificates only.
 - No TLS session resumption, no HTTP/2.
