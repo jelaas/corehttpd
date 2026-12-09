@@ -54,6 +54,20 @@ make
 This produces the static binaries `./corehttpd` and
 `./corehttpd-acme` (the Let's Encrypt companion).
 
+They are static PIEs, loaded at a random address (ASLR), built with
+stack protection and full RELRO.
+
+- **musl-gcc:** the wrapper script can't build a static PIE by itself
+  (`-static-pie` quietly gives a dynamic binary), so for it the Makefile
+  links musl's `rcrt1.o` directly.
+- **Other compilers**, such as a musl cross-compiler or `make CC=gcc`,
+  get `-static-pie`.
+- **libjansson** must be position-independent too. If the link complains
+  about a relocation "when making a PIE object", rebuild libjansson with
+  `-fPIE`. Debian's compiler does this by default.
+- **Check:** after each link the Makefile refuses a binary that is
+  dynamic or not a PIE.
+
 ## Running
 
 corehttpd must be started as root, because it binds ports 80 and 443:
@@ -900,6 +914,38 @@ certificates must still be ECDSA P-256 for corehttpd.
   is root or shares its account with a CGI user: a CGI program running
   as the httpd's user could signal or stop it. Prefer a dedicated
   `httpd_user` over `nobody`, which other services often share.
+- The httpd is also sandboxed once it has switched users, before it
+  accepts a connection. The startup log shows what is in force, for
+  example `httpd sandbox: seccomp filter, Landlock ABI 6`.
+  - **Process protection.** Its own user cannot trace it or read its
+    memory, which holds the TLS keys. It leaves no core dump and cannot
+    gain privileges.
+  - **seccomp filter.** It allows only the system calls the httpd needs.
+    - The httpd works only on descriptors it already holds: the
+      listening sockets, client connections, its socket pairs to the
+      master and to the CGI broker, and the error log.
+    - So it cannot open sockets, start processes, run programs, open
+      files for writing, or make memory executable.
+    - A blocked call is logged (`httpd sandbox: system call N is not
+      allowed`) and the httpd exits. The master then handles it like any
+      other httpd failure.
+    - The filter is tested on x86_64. aarch64 and riscv64 use the same
+      list, untested. Other architectures get no filter, and a warning
+      is logged.
+  - **Landlock** (Linux 5.13 and later, if the kernel enables it).
+    - The httpd can only read files, and only beneath the configured
+      `documentroot`s and the ACME directory.
+    - Newer kernels also block TCP connections (6.7 and later) and
+      signals to other processes (6.12 and later).
+    - The directories are opened at startup, through symlinks, so a
+      `documentroot` created later needs a reload.
+    - A directory matched by a glob pattern that is a symlink to a place
+      outside these directories gets 403. Give it its own entry with a
+      `documentroot` instead.
+    - Without Landlock, file access is limited by file permissions only.
+  - **CGI broker.** It is not sandboxed: it runs as root to switch
+    users, and anything applied to it would be inherited by the CGI
+    programs.
 - CGI programs receive the client's address and the request's header
   fields, including cookies, but never the Basic-auth credentials. The
   broker builds their environment itself and checks the fields it gets

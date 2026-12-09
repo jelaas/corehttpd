@@ -8,6 +8,7 @@
 #include <grp.h>
 #include <jansson.h>
 #include <limits.h>
+#include <link.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pwd.h>
@@ -18,6 +19,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -2340,6 +2342,307 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
 }
 
 /* =====================================================================
+ * httpd sandbox
+ *
+ * The httpd parses everything clients send (HTTP and TLS) and holds the
+ * TLS keys.  Once it runs as the httpd user, and before it accepts a
+ * connection, it gives up what it does not need:
+ *
+ *  - its own user cannot trace it or read its memory, it leaves no core
+ *    dump, and it can never gain privileges (PR_SET_NO_NEW_PRIVS);
+ *  - Landlock (Linux 5.13+, when the kernel enables it): files can be
+ *    read, never written, and only beneath the configured directories
+ *    and the ACME directory; no TCP bind or connect (6.7+); no signals
+ *    or abstract sockets outside the httpd (6.12+);
+ *  - a seccomp filter allows only the system calls the httpd makes.  All
+ *    its work is on descriptors it already holds: the listening sockets,
+ *    the client connections, the socket pairs to the master (access log)
+ *    and to the CGI broker, and the error log.  So: no new sockets, no
+ *    processes, no exec, files opened read-only, no executable memory,
+ *    signals only to itself.  A blocked call is logged and the httpd
+ *    exits, which the master handles like any httpd failure.
+ * ===================================================================== */
+
+/* Landlock ABI (<linux/landlock.h> is not visible to musl-gcc) */
+struct LlRuleset { uint64_t fs, net, scoped; };
+struct LlBeneath { uint64_t allowed; int32_t parent_fd; } __attribute__((packed));
+#define LL_CREATE_VERSION 1u
+#define LL_PATH_BENEATH   1
+#define LL_READ_FILE      (1ull << 2)
+#define LL_READ_DIR       (1ull << 3)
+#ifndef SYS_landlock_create_ruleset
+#define SYS_landlock_create_ruleset 444
+#define SYS_landlock_add_rule       445
+#define SYS_landlock_restrict_self  446
+#endif
+
+/* allow reading beneath path; -1 (errno set) when it cannot be opened */
+static int ll_allow_read(int rs, const char *path) {
+    int fd = open(path, O_PATH | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    struct LlBeneath rule = { LL_READ_FILE | LL_READ_DIR, fd };
+    if (fstat(fd, &st) == 0 && !S_ISDIR(st.st_mode))
+        rule.allowed = LL_READ_FILE;
+    long r = syscall(SYS_landlock_add_rule, rs, LL_PATH_BENEATH, &rule, 0);
+    int e = errno;
+    close(fd);
+    errno = e;
+    return r < 0 ? -1 : 0;
+}
+
+/* Every configured directory that is served.  The paths are opened now,
+ * through symlinks.  A glob directory, or one that does not exist yet,
+ * is reached beneath its parent's path (cov: the nearest allowed
+ * ancestor), so only a path outside it is worth a warning.  Returns the
+ * number of rules added. */
+static int ll_allow_dirs(int rs, const DirCfg *d, const char *cov) {
+    int n = 0;
+    if (d->deny) return 0;
+    if (d->path) {
+        if (ll_allow_read(rs, d->path) == 0) {
+            cov = d->path;
+            n++;
+        } else if (!cov || !path_prefix(cov, d->path)) {
+            log_warn("httpd sandbox: %s: %s; files there cannot be served "
+                     "until corehttpd is reloaded", d->path, strerror(errno));
+        }
+    }
+    for (int i = 0; i < d->n_subdirs; i++)
+        n += ll_allow_dirs(rs, d->subdirs[i], cov);
+    return n;
+}
+
+/* Returns the Landlock ABI in force, or 0 (not available or failed). */
+static long sandbox_landlock(const Config *cfg) {
+    long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LL_CREATE_VERSION);
+    if (abi < 1) {
+        log_info("httpd sandbox: Landlock is not available (%s); file "
+                 "access is limited by file permissions", strerror(errno));
+        return 0;
+    }
+    struct LlRuleset ra = { 0, 0, 0 };
+    size_t sz = offsetof(struct LlRuleset, net);
+    ra.fs = (1ull << 13) - 1;              /* ABI 1: execute .. make_sym */
+    if (abi >= 2) ra.fs |= 1ull << 13;     /* refer (link, rename) */
+    if (abi >= 3) ra.fs |= 1ull << 14;     /* truncate */
+    if (abi >= 5) ra.fs |= 1ull << 15;     /* ioctl on devices */
+    if (abi >= 4) {
+        ra.net = 3;                        /* TCP bind and connect */
+        sz = offsetof(struct LlRuleset, scoped);
+    }
+    if (abi >= 6) {
+        ra.scoped = 3;                     /* abstract sockets, signals */
+        sz = sizeof ra;
+    }
+    int rs = (int)syscall(SYS_landlock_create_ruleset, &ra, sz, 0);
+    if (rs < 0) {
+        log_warn("httpd sandbox: Landlock: %s", strerror(errno));
+        return 0;
+    }
+    int n = 0;
+    for (int i = 0; i < cfg->n_sites; i++)
+        n += ll_allow_dirs(rs, cfg->sites[i]->root, NULL);
+    const char *le = cfg->letsencrypt_root ? cfg->letsencrypt_root
+                                           : "/var/www/letsencrypt";
+    if (ll_allow_read(rs, le) == 0)
+        n++;
+    else if (cfg->letsencrypt_root)
+        log_warn("httpd sandbox: %s: %s; ACME challenges cannot be answered "
+                 "until corehttpd is reloaded", le, strerror(errno));
+    long r = syscall(SYS_landlock_restrict_self, rs, 0);
+    int e = errno;
+    close(rs);
+    if (r < 0) {
+        log_warn("httpd sandbox: Landlock: %s", strerror(e));
+        return 0;
+    }
+    log_debug("httpd sandbox: Landlock rules for %d paths", n);
+    return abi;
+}
+
+/* classic BPF and seccomp ABI (<linux/filter.h>, <linux/seccomp.h>) */
+typedef struct { uint16_t code; uint8_t jt, jf; uint32_t k; } SfInsn;
+typedef struct { unsigned short len; SfInsn *filter; } SfProg;
+#define SF_LD    0x20                 /* BPF_LD | BPF_W | BPF_ABS */
+#define SF_JEQ   0x15                 /* BPF_JMP | BPF_JEQ | BPF_K */
+#define SF_JGE   0x35                 /* BPF_JMP | BPF_JGE | BPF_K */
+#define SF_JSET  0x45                 /* BPF_JMP | BPF_JSET | BPF_K */
+#define SF_RET   0x06                 /* BPF_RET | BPF_K */
+#define SC_ALLOW 0x7fff0000u          /* SECCOMP_RET_ALLOW */
+#define SC_TRAP  0x00030000u          /* SECCOMP_RET_TRAP: SIGSYS */
+#define SC_MODE_FILTER 2              /* SECCOMP_MODE_FILTER */
+/* struct seccomp_data { int nr; u32 arch; u64 ip; u64 args[6]; } */
+#define SD_NR    0
+#define SD_ARCH  4
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define SD_ARG(i) (16 + 8 * (i) + 4)  /* the argument's low 32 bits */
+#else
+#define SD_ARG(i) (16 + 8 * (i))
+#endif
+
+#if defined(__x86_64__) && !defined(__ILP32__)
+#define SF_ARCH 0xc000003eu           /* AUDIT_ARCH_X86_64 */
+#elif defined(__aarch64__) && !defined(__ILP32__) && \
+      __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define SF_ARCH 0xc00000b7u           /* AUDIT_ARCH_AARCH64 */
+#elif defined(__riscv) && __riscv_xlen == 64
+#define SF_ARCH 0xc00000f3u           /* AUDIT_ARCH_RISCV64 */
+#endif
+
+#ifdef SF_ARCH
+#define SF_MAX 200
+typedef struct { SfInsn i[SF_MAX]; int n; } SfBuf;
+
+static void sf(SfBuf *b, uint16_t code, uint8_t jt, uint8_t jf, uint32_t k) {
+    if (b->n < SF_MAX) b->i[b->n] = (SfInsn){ code, jt, jf, k };
+    b->n++;                           /* an overflow is refused later */
+}
+
+/* allow system call nr */
+static void sf_allow(SfBuf *b, long nr) {
+    sf(b, SF_JEQ, 0, 1, (uint32_t)nr);
+    sf(b, SF_RET, 0, 0, SC_ALLOW);
+}
+
+/* allow nr when argument a has none of the bits in mask */
+static void sf_allow_clear(SfBuf *b, long nr, int a, uint32_t mask) {
+    sf(b, SF_JEQ, 0, 4, (uint32_t)nr);
+    sf(b, SF_LD, 0, 0, SD_ARG(a));
+    sf(b, SF_JSET, 1, 0, mask);
+    sf(b, SF_RET, 0, 0, SC_ALLOW);
+    sf(b, SF_RET, 0, 0, SC_TRAP);
+}
+
+/* allow nr when argument a is one of v[0..n-1] (n <= 8) */
+static void sf_allow_eq(SfBuf *b, long nr, int a, const uint32_t *v, int n) {
+    sf(b, SF_JEQ, 0, (uint8_t)(n + 3), (uint32_t)nr);
+    sf(b, SF_LD, 0, 0, SD_ARG(a));
+    for (int i = 0; i < n; i++) sf(b, SF_JEQ, (uint8_t)(n - i), 0, v[i]);
+    sf(b, SF_RET, 0, 0, SC_TRAP);
+    sf(b, SF_RET, 0, 0, SC_ALLOW);
+}
+
+static void sandbox_sigsys(int sig, siginfo_t *si, void *uc) {
+    (void)sig; (void)uc;
+    log_err("httpd sandbox: system call %d is not allowed (seccomp); the "
+            "httpd stops", si->si_syscall);
+    _exit(1);
+}
+#endif
+
+/* Returns 1 when the filter is in place. */
+static int sandbox_seccomp(void) {
+#ifndef SF_ARCH
+    log_warn("httpd sandbox: no system-call filter for this architecture");
+    return 0;
+#else
+    /* plain allows, the most frequent first */
+    static const long plain[] = {
+        SYS_sendto, SYS_read, SYS_write, SYS_close, SYS_ppoll,
+#ifdef SYS_poll
+        SYS_poll,
+#endif
+        SYS_recvfrom, SYS_readv, SYS_writev,
+#ifdef SYS_accept
+        SYS_accept,
+#endif
+        SYS_accept4, SYS_getpeername, SYS_getsockname, SYS_setsockopt,
+        SYS_getsockopt, SYS_shutdown,
+        SYS_fstat,
+#ifdef SYS_stat
+        SYS_stat, SYS_lstat,
+#endif
+#ifdef SYS_newfstatat
+        SYS_newfstatat,
+#endif
+#ifdef SYS_statx
+        SYS_statx,
+#endif
+#ifdef SYS_readlink
+        SYS_readlink,
+#endif
+        SYS_readlinkat, SYS_lseek, SYS_fcntl, SYS_getrandom,
+        SYS_munmap, SYS_mremap, SYS_madvise, SYS_brk,
+        SYS_clock_gettime, SYS_clock_getres, SYS_gettimeofday,
+#ifdef SYS_time
+        SYS_time,
+#endif
+        SYS_nanosleep, SYS_clock_nanosleep,
+        SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn,
+        SYS_getpid, SYS_gettid, SYS_exit, SYS_exit_group,
+#ifdef SYS_restart_syscall
+        SYS_restart_syscall,
+#endif
+    };
+    SfBuf b;
+    b.n = 0;
+    sf(&b, SF_LD, 0, 0, SD_ARCH);
+    sf(&b, SF_JEQ, 1, 0, SF_ARCH);
+    sf(&b, SF_RET, 0, 0, SC_TRAP);
+    sf(&b, SF_LD, 0, 0, SD_NR);
+#ifdef __x86_64__
+    sf(&b, SF_JGE, 0, 1, 0x40000000u);       /* x32 system calls */
+    sf(&b, SF_RET, 0, 0, SC_TRAP);
+#endif
+    for (size_t i = 0; i < sizeof plain / sizeof plain[0]; i++)
+        sf_allow(&b, plain[i]);
+    /* files: read-only (O_TRUNC truncates even with O_RDONLY) */
+    uint32_t wr = O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND;
+#ifdef SYS_open
+    sf_allow_clear(&b, SYS_open, 1, wr);
+#endif
+    sf_allow_clear(&b, SYS_openat, 2, wr);
+    /* memory: never executable */
+    sf_allow_clear(&b, SYS_mmap, 2, PROT_EXEC);
+    sf_allow_clear(&b, SYS_mprotect, 2, PROT_EXEC);
+    /* ioctl: the send-queue size (conn_write_deadline), and the tty
+     * check stdio makes on stdout */
+    static const uint32_t ioc[] = { TIOCOUTQ, TIOCGWINSZ };
+    sf_allow_eq(&b, SYS_ioctl, 1, ioc, 2);
+    /* signals only to itself (abort) */
+    uint32_t self = (uint32_t)getpid();
+    sf_allow_eq(&b, SYS_tkill, 0, &self, 1);
+    sf_allow_eq(&b, SYS_tgkill, 0, &self, 1);
+    sf(&b, SF_RET, 0, 0, SC_TRAP);
+    if (b.n > SF_MAX) {
+        log_err("httpd sandbox: the system-call filter is too long");
+        _exit(1);
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = sandbox_sigsys;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSYS, &sa, NULL);
+    SfProg prog = { (unsigned short)b.n, b.i };
+    if (prctl(PR_SET_SECCOMP, SC_MODE_FILTER, &prog, 0, 0) < 0) {
+        log_warn("httpd sandbox: no system-call filter (seccomp: %s)",
+                 strerror(errno));
+        return 0;
+    }
+    return 1;
+#endif
+}
+
+static void httpd_sandbox(const Config *cfg) {
+    /* the TLS keys are in this process: no ptrace or /proc/PID/mem
+     * access by the httpd user, no core dumps */
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    struct rlimit nocore = { 0, 0 };
+    setrlimit(RLIMIT_CORE, &nocore);
+    /* needed for Landlock and seccomp as an unprivileged process */
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+        log_warn("httpd sandbox: PR_SET_NO_NEW_PRIVS: %s", strerror(errno));
+    long ll = sandbox_landlock(cfg);
+    const char *sc = sandbox_seccomp() ? "seccomp filter"
+                                       : "NO seccomp filter";
+    if (ll) log_info("httpd sandbox: %s, Landlock ABI %ld", sc, ll);
+    else    log_info("httpd sandbox: %s, no Landlock", sc);
+}
+
+/* =====================================================================
  * httpd process
  * ===================================================================== */
 static struct SrvCtx *g_ctx;
@@ -2353,6 +2656,8 @@ static void run_httpd(struct SrvCtx *ctx) {
     /* a stuck CGI broker must not block the httpd forever on a send */
     struct timeval tv = { .tv_sec = 60, .tv_usec = 0 };
     setsockopt(ctx->cgi_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+
+    httpd_sandbox(ctx->cfg);
 
     struct pollfd pfds[2] = {
         { .fd = ctx->srv80,  .events = POLLIN },
@@ -3543,7 +3848,25 @@ static void usage(FILE *out) {
         "See the README for the configuration file formats.\n");
 }
 
+/* Make the RELRO segment (.init_array, .fini_array, .data.rel.ro, .got)
+ * read-only, as the dynamic loader does for dynamic programs: musl's
+ * static start-up code leaves it writable. */
+static int relro_cb(struct dl_phdr_info *info, size_t size, void *arg) {
+    (void)size; (void)arg;
+    uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_GNU_RELRO) continue;
+        uintptr_t s = (info->dlpi_addr + ph->p_vaddr) & ~(pg - 1);
+        uintptr_t e = (info->dlpi_addr + ph->p_vaddr + ph->p_memsz) & ~(pg - 1);
+        if (e > s && mprotect((void *)s, e - s, PROT_READ) < 0)
+            fprintf(stderr, "corehttpd: RELRO: %s\n", strerror(errno));
+    }
+    return 1;                          /* the first object is the program */
+}
+
 int main(int argc, char **argv) {
+    dl_iterate_phdr(relro_cb, NULL);
     g_argv = argv;                     /* for restarts (reexec_self) */
     const char *cfgpath = "/etc/corehttpd/config.jsonc";
     const char *errcfg = "/etc/corehttpd/errorlog.jsonc";
