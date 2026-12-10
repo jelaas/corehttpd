@@ -2,7 +2,13 @@
  *
  * Implements just enough for a modern Firefox (NSS) to connect:
  *   - TLS 1.3 only, cipher suite TLS_AES_128_GCM_SHA256
- *   - key exchange X25519 (RFC 7748)
+ *   - key exchange X25519MLKEM768 (hybrid post-quantum, ML-KEM-768 from
+ *     mlkem.c; draft-ietf-tls-ecdhe-mlkem) when the client sends that
+ *     share, otherwise X25519 (RFC 7748).  Once the hybrid share is
+ *     chosen, any failure in it aborts the handshake: there is no
+ *     fallback to the client's plain X25519 share.  The config can turn
+ *     the hybrid off ("tls_mlkem": false); then its shares are ignored
+ *     like those of any other unsupported group.
  *   - signature scheme ecdsa_secp256r1_sha256, signed in-process with
  *     deterministic RFC 6979 nonces (no external programs).  The
  *     certificate must be ECDSA P-256 (e.g. Let's Encrypt ECDSA cert).
@@ -12,12 +18,14 @@
  *   - no PSK / session resumption / early data / ALPN
  *
  * In-process primitives: SHA-256, HMAC-SHA256, HKDF (RFC 5869),
- * X25519, AES-128, GCM, ECDSA P-256.  Verified against OpenSSL and
- * GnuTLS clients.  Everything that touches secrets (ECDSA nonce and
- * key, AES key and state, GHASH key) runs in constant time.
+ * X25519, AES-128, GCM, ECDSA P-256, and ML-KEM-768 with SHA-3 in
+ * mlkem.c.  Verified against OpenSSL and GnuTLS clients.  Everything
+ * that touches secrets (ECDSA nonce and key, AES key and state, GHASH
+ * key, ML-KEM randomness) runs in constant time.
  */
 #define _GNU_SOURCE
 #include "corehttpd.h"
+#include "mlkem.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1729,9 +1737,20 @@ static unsigned char *msg_start(Arena *a, unsigned char type, size_t bodylen) {
 /* =====================================================================
  * handshake (RFC 8446)
  * ===================================================================== */
+
+/* named groups.  X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem §4) puts
+ * the ML-KEM part FIRST, against the hybrid naming convention:
+ *   client share  = ML-KEM-768 encapsulation key (1184) || X25519 (32)
+ *   server share  = ML-KEM-768 ciphertext (1088)        || X25519 (32)
+ *   shared secret = ML-KEM shared secret (32)           || X25519 (32) */
+#define GROUP_X25519          29
+#define GROUP_X25519MLKEM768  0x11ec
+#define HYBRID_CLIENT_SHARE   (MLKEM768_PK_BYTES + 32)        /* 1216 */
+#define HYBRID_SERVER_SHARE   (MLKEM768_CT_BYTES + 32)        /* 1120 */
+
 TlsConn *tls_server_handshake(Arena *a, int fd, const TlsKey *key,
                               tls_pick_key_fn pick, void *pick_arg,
-                              int timeout, const int pre_fd[2]) {
+                              int timeout, const int pre_fd[2], int mlkem) {
     TlsConn *c = calloc(1, sizeof(*c));
     if (!c) die_oom();
     c->fd = fd;
@@ -1758,6 +1777,7 @@ TlsConn *tls_server_handshake(Arena *a, int fd, const TlsKey *key,
     unsigned char eph[32], ecdhe[32], early[32], derived[32], hs_secret[32];
     unsigned char chs[32], shs[32], d2[32], master[32], caps[32], saps[32];
     unsigned char fkey[32], cfkey[32];
+    unsigned char ss_mlkem[MLKEM768_SS_BYTES], shared[64];
 
     /* ---- ClientHello ---- */
     unsigned char *ch;
@@ -1792,6 +1812,11 @@ TlsConn *tls_server_handshake(Arena *a, int fd, const TlsKey *key,
 
     int has_13 = 0, has_x25519 = 0, has_ecdsa = 0;
     unsigned char client_pub[32];
+    /* the client's X25519MLKEM768 share (HYBRID_CLIENT_SHARE bytes).  It
+     * points into ch, which hs_read_msg allocated from the arena for this
+     * message alone, so it stays valid for the whole handshake. */
+    const unsigned char *hybrid = NULL;
+    int hybrid_bad = 0;            /* the client sent one, wrongly sized */
     char sni[256];
     int has_sni = 0;
     sni[0] = 0;
@@ -1809,19 +1834,34 @@ TlsConn *tls_server_handshake(Arena *a, int fd, const TlsKey *key,
                 for (unsigned i = 0; i < n && 1 + 2 * (i + 1) <= el; i++)
                     if (get_u16(body + off + 1 + 2 * i) == 0x0304) has_13 = 1;
             } else if (et == 51 && el >= 2) {          /* key_share */
+                /* KeyShareClientHello: uint16 length, then entries
+                 * (uint16 group, uint16 length, share) that fill it
+                 * exactly.  Bad framing is fatal (decode_error): skipping
+                 * the rest could hide a hybrid share and quietly leave
+                 * only X25519. */
                 unsigned kl = get_u16(body + off);
                 size_t p = off + 2, kend = p + kl;
-                if (kend <= off + el) {
-                    while (p + 4 <= kend) {
-                        unsigned g = get_u16(body + p);
-                        unsigned gl = get_u16(body + p + 2);
-                        if (p + 4 + gl > kend) break;
-                        if (g == 29 && gl == 32 && !has_x25519) {
-                            memcpy(client_pub, body + p + 4, 32);
-                            has_x25519 = 1;
-                        }
-                        p += 4 + gl;
+                if (kend != off + el) { alert = 50; goto fail; }
+                while (p < kend) {
+                    if (p + 4 > kend) { alert = 50; goto fail; }
+                    unsigned g = get_u16(body + p);
+                    unsigned gl = get_u16(body + p + 2);
+                    if (p + 4 + gl > kend) { alert = 50; goto fail; }
+                    const unsigned char *share = body + p + 4;
+                    if (g == GROUP_X25519 && gl == 32 && !has_x25519) {
+                        memcpy(client_pub, share, 32);
+                        has_x25519 = 1;
+                    } else if (g == GROUP_X25519MLKEM768 && mlkem &&
+                               !hybrid && !hybrid_bad) {
+                        /* the first entry for the group decides.  With
+                         * the hybrid turned off in the config the group
+                         * is unsupported and its shares are skipped: a
+                         * fixed policy, not a fallback an attacker could
+                         * trigger. */
+                        if (gl == HYBRID_CLIENT_SHARE) hybrid = share;
+                        else hybrid_bad = 1;
                     }
+                    p += 4 + gl;
                 }
             } else if (et == 13 && el >= 2) {          /* signature_algorithms */
                 unsigned n = get_u16(body + off);
@@ -1852,7 +1892,11 @@ TlsConn *tls_server_handshake(Arena *a, int fd, const TlsKey *key,
         }
     }
     if (!has_13) { alert = 70; goto fail; }            /* protocol_version */
-    if (!has_x25519 || !has_ecdsa || !has_aes128) goto fail;
+    /* A hybrid share is preferred over X25519 and, once offered, must
+     * work: a wrongly sized one aborts (illegal_parameter) and never
+     * falls back to the client's X25519 share. */
+    if (hybrid_bad) { alert = 47; goto fail; }
+    if ((!has_x25519 && !hybrid) || !has_ecdsa || !has_aes128) goto fail;
 
     /* pick the certificate: SNI -> site key, otherwise the default */
     const TlsKey *skey = key;
@@ -1879,7 +1923,9 @@ TlsConn *tls_server_handshake(Arena *a, int fd, const TlsKey *key,
         unsigned char base[32] = {9};
         x25519(eph_pub, eph, base);
     }
-    x25519(ecdhe, eph, client_pub);
+    /* with the hybrid group, the X25519 half is the last 32 bytes of the
+     * hybrid share; a separate X25519 share is then ignored */
+    x25519(ecdhe, eph, hybrid ? hybrid + MLKEM768_PK_BYTES : client_pub);
     {
         /* a low-order client share gives the all-zero secret: abort
          * (RFC 8446 §7.4.2) */
@@ -1888,15 +1934,37 @@ TlsConn *tls_server_handshake(Arena *a, int fd, const TlsKey *key,
         if (!acc) { alert = 47; goto fail; }       /* illegal_parameter */
     }
 
+    /* ML-KEM-768: check the client's encapsulation key and encapsulate
+     * to it.  A malformed key (a coefficient >= q) is illegal_parameter;
+     * an RNG failure is internal_error.  Either way: abort, no fallback. */
+    unsigned char *kem_ct = NULL;
+    size_t share_len = 32, shared_len = 32;
+    if (hybrid) {
+        kem_ct = arena_alloc(a, MLKEM768_CT_BYTES);
+        if (!kem_ct) goto fail;
+        int kr = mlkem768_encaps(kem_ct, ss_mlkem, hybrid);
+        if (kr < 0) { alert = kr == -1 ? 47 : 80; goto fail; }
+        memcpy(shared, ss_mlkem, 32);              /* ML-KEM secret first */
+        memcpy(shared + 32, ecdhe, 32);
+        share_len = HYBRID_SERVER_SHARE;
+        shared_len = 64;
+    } else {
+        memcpy(shared, ecdhe, 32);
+    }
+
     unsigned char zeros[32] = {0};
     Sha256 tr_empty;                 /* "derived" secrets use empty messages */
     sha256_init(&tr_empty);
     hkdf_extract(early, zeros, 32, zeros, 32);
     derive_secret(derived, early, "derived", &tr_empty);
-    hkdf_extract(hs_secret, derived, 32, ecdhe, 32);
+    /* the (EC)DHE input: 32 bytes for X25519, 64 for the hybrid; only the
+     * secret changes, the transcript is hashed as always */
+    hkdf_extract(hs_secret, derived, 32, shared, shared_len);
 
     /* ---- ServerHello ---- */
-    size_t sh_body = 2 + 32 + 1 + sid_len + 2 + 1 + 2 + 46;
+    size_t ks_len = 2 + 2 + share_len;         /* key_share: group, len, share */
+    size_t ext_len = 6 + 4 + ks_len;           /* + supported_versions (6) */
+    size_t sh_body = 2 + 32 + 1 + sid_len + 2 + 1 + 2 + ext_len;
     unsigned char *sh = msg_start(a, 2, sh_body);
     if (!sh) goto fail;
     {
@@ -1908,14 +1976,20 @@ TlsConn *tls_server_handshake(Arena *a, int fd, const TlsKey *key,
         if (sid_len) { memcpy(p, sid, sid_len); p += sid_len; }
         put_u16(p, 0x1301); p += 2;                    /* TLS_AES_128_GCM_SHA256 */
         *p++ = 0;                                      /* null compression */
-        put_u16(p, 46); p += 2;                        /* extensions length */
+        put_u16(p, (unsigned)ext_len); p += 2;         /* extensions length */
         /* supported_versions = TLS 1.3 (just the selected version) */
         put_u16(p, 43); put_u16(p + 2, 2);
         put_u16(p + 4, 0x0304); p += 6;
-        /* key_share = x25519 */
-        put_u16(p, 51); put_u16(p + 2, 36);
-        put_u16(p + 4, 29); put_u16(p + 6, 32);
-        memcpy(p + 8, eph_pub, 32);
+        /* key_share = x25519, or X25519MLKEM768: ciphertext || x25519 */
+        put_u16(p, 51); put_u16(p + 2, (unsigned)ks_len);
+        put_u16(p + 4, hybrid ? GROUP_X25519MLKEM768 : GROUP_X25519);
+        put_u16(p + 6, (unsigned)share_len);
+        p += 8;
+        if (hybrid) {
+            memcpy(p, kem_ct, MLKEM768_CT_BYTES);
+            p += MLKEM768_CT_BYTES;
+        }
+        memcpy(p, eph_pub, 32);
     }
     size_t shlen = 4 + sh_body;
     sha256_update(&tr, sh, shlen);
@@ -2081,6 +2155,8 @@ TlsConn *tls_server_handshake(Arena *a, int fd, const TlsKey *key,
 fail:
     secure_zero(eph, sizeof eph);
     secure_zero(ecdhe, sizeof ecdhe);
+    secure_zero(ss_mlkem, sizeof ss_mlkem);
+    secure_zero(shared, sizeof shared);
     secure_zero(early, sizeof early);
     secure_zero(derived, sizeof derived);
     secure_zero(hs_secret, sizeof hs_secret);

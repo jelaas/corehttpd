@@ -81,6 +81,7 @@ typedef struct Config {
     const char *access_log_owner;        /* "user[:group]" */
     int         access_log_mode;         /* -1 = default 0640 */
     size_t      arena_size;
+    int         tls_mlkem;               /* offer X25519MLKEM768 (default 1) */
     int         def_header_timeout, def_body_timeout, def_keepalive;
     int         def_cgi_timeout;
     CgiLimits   cgi_limits;              /* default for every CGI entry */
@@ -258,10 +259,11 @@ TlsKey *tls_load_key(Arena *, const char *cert_file, const char *key_file);
 typedef const TlsKey *(*tls_pick_key_fn)(const char *sni, void *arg);
 
 /* timeout: seconds for the whole handshake; pre_fd: listening sockets
- * for idle preemption (may be NULL) */
+ * for idle preemption (may be NULL); mlkem: 0 = ignore X25519MLKEM768
+ * key shares (config "tls_mlkem": false), X25519 only */
 TlsConn *tls_server_handshake(Arena *, int fd, const TlsKey *defkey,
                               tls_pick_key_fn pick, void *arg, int timeout,
-                              const int pre_fd[2]);
+                              const int pre_fd[2], int mlkem);
 ssize_t  tls_read (TlsConn *, void *, size_t);
 /* encrypts and sends all of buf before deadline(arg) (see io_write_all_fn);
  * after a failure the connection is unusable for writing */

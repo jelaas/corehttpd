@@ -255,7 +255,7 @@ static const char *const TOP_KEYS[] = {
     "httpd_user", "cgi_user", "cert_file", "key_file", "letsencrypt_root",
     "acme_account_key", "acme_url",            /* read by corehttpd-acme */
     "access_log", "access_log_owner", "access_log_mode", "arena_size",
-    "defaults", "cgi_limits", "sites", NULL };
+    "tls_mlkem", "defaults", "cgi_limits", "sites", NULL };
 static const char *const TIMEOUT_KEYS[] = {
     "header_timeout", "body_timeout", "keepalive_timeout", "cgi_timeout",
     NULL };
@@ -455,6 +455,9 @@ static int config_validate(json_t *root) {
               json_integer_value(v) > ARENA_MAX))
         return cfg_bad("top level", "arena_size", "must be a number of bytes "
                        "from 1 MiB to 1 GiB");
+    v = json_object_get(root, "tls_mlkem");
+    if (v && !json_is_boolean(v))
+        return cfg_bad("top level", "tls_mlkem", "must be true or false");
     v = json_object_get(root, "defaults");
     if (v && (!json_is_object(v) ||
               check_keys(v, TIMEOUT_KEYS, "defaults") < 0 ||
@@ -758,6 +761,11 @@ Config *config_load(Arena *a, const char *path) {
     c->access_log_owner = arena_strdup(a, j_str(root, "access_log_owner"));
     c->access_log_mode  = j_mode(root, "access_log_mode", -1);
     c->arena_size       = j_int(root, "arena_size", 32u << 20);
+    c->tls_mlkem        = !json_is_false(json_object_get(root, "tls_mlkem"));
+    if (!c->tls_mlkem)
+        log_warn("config: tls_mlkem is false: no post-quantum key exchange "
+                 "(X25519MLKEM768), only X25519.  Clients that send no "
+                 "X25519 key share (Go 1.26+ by default) cannot connect");
     if (!c->httpd_user || !c->cgi_user ||
         (j_str(root, "cert_file") && !c->cert_file) ||
         (j_str(root, "key_file") && !c->key_file) ||
@@ -2045,7 +2053,8 @@ static void handle_connection(struct SrvCtx *ctx, int fd, int is_tls) {
     if (is_tls) {
         conn.tls = tls_server_handshake(ctx->arena, fd, cfg->tls_key,
                                         pick_site_key, ctx->cfg,
-                                        cfg->def_header_timeout, conn.pre_fd);
+                                        cfg->def_header_timeout, conn.pre_fd,
+                                        cfg->tls_mlkem);
         if (!conn.tls) {
             log_warn("TLS handshake failed (client %s)", ip);
             close(fd);

@@ -5,15 +5,18 @@ A minimal, secure HTTP/1.1 web server written in C, with built-in TLS 1.3.
 corehttpd is intentionally small: one static binary, one optional library
 dependency (`libjansson` for parsing the configuration), no other external
 programs at runtime. All cryptography (SHA-256, HMAC, HKDF, X25519,
-AES-128-GCM, ECDSA P-256) is implemented in-process — no OpenSSL or other
-TLS library is needed to run it.
+ML-KEM-768 with SHA-3, AES-128-GCM, ECDSA P-256) is implemented
+in-process — no OpenSSL or other TLS library is needed to run it.
 
 Features:
 
 - HTTP/1.1 with keep-alive, IPv4
-- TLS 1.3 (cipher suite `TLS_AES_128_GCM_SHA256`, key exchange X25519,
-  ECDSA P-256 certificates) — works with current Firefox, Chrome, curl,
-  OpenSSL and GnuTLS clients
+- TLS 1.3 (cipher suite `TLS_AES_128_GCM_SHA256`, ECDSA P-256
+  certificates) — works with current Firefox, Chrome, curl, OpenSSL and
+  GnuTLS clients
+- Post-quantum hybrid key exchange X25519MLKEM768 for clients that offer
+  it (current Firefox, Chrome, Safari, OpenSSL 3.5+, Go 1.24+), plain
+  X25519 for the rest — see "Post-quantum key exchange"
 - Virtual hosts with a hierarchy of directories (`site -> dir -> subdir …`)
 - HTTP Basic authentication with constant-time password comparison
 - IP-address / IP-network access control
@@ -52,7 +55,17 @@ make
 ```
 
 This produces the static binaries `./corehttpd` and
-`./corehttpd-acme` (the Let's Encrypt companion).
+`./corehttpd-acme` (the Let's Encrypt companion). `corehttpd` is built
+from `corehttpd.c`, `tls.c` and `mlkem.c` (ML-KEM-768 and SHA-3); no
+dependency beyond libjansson.
+
+`make mlkem_test` builds a development harness for `mlkem.c` (not part
+of `make all`, built with the host `cc` and libjansson). On its own it
+runs the self-tests: SHA-3 vectors, the field and NTT arithmetic,
+10,000 round trips, tampered ciphertexts and keys, and the C2SP
+accumulated vectors. `--acvp DIR` adds the NIST ACVP ML-KEM-768
+known-answer tests, and `--cctv DIR` adds the C2SP test vectors. The
+comment at the top of `mlkem_test.c` says where to download them.
 
 They are static PIEs, loaded at a random address (ASLR), built with
 stack protection and full RELRO.
@@ -236,6 +249,11 @@ A full example:
   // Size of the per-connection request arena (default: 32 MB).
   "arena_size": 33554432,
 
+  // Post-quantum hybrid key exchange X25519MLKEM768 (default: true).
+  // Only for emergencies: with false, some clients can no longer
+  // connect.  See "Post-quantum key exchange".
+  "tls_mlkem": true,
+
   // Global timeouts in seconds.  Individual directories may override
   // them (see below).
   "defaults": {
@@ -321,6 +339,7 @@ A full example:
 | `access_log_owner` | owner of the access log file (`user[:group]`)      | `root`                |
 | `access_log_mode`  | mode of the access log file (octal string)         | `0640`                |
 | `arena_size`       | request arena size (bytes, 1 MiB to 1 GiB)         | 32 MB                 |
+| `tls_mlkem`        | offer the X25519MLKEM768 key exchange; `false` = X25519 only (**some clients then fail**, see "Post-quantum key exchange") | `true` |
 | `defaults`         | global timeouts (see below)                        | 10 / 30 / 60 seconds  |
 | `cgi_limits`       | resource limits for CGI programs (see "CGI")       | none                  |
 | `sites`            | array of virtual hosts                             | —                     |
@@ -641,8 +660,9 @@ master at startup.
 
 ## TLS / HTTPS
 
-- TLS 1.3 only, cipher suite `TLS_AES_128_GCM_SHA256`, X25519 key
-  exchange, `ecdsa_secp256r1_sha256` signatures.
+- TLS 1.3 only, cipher suite `TLS_AES_128_GCM_SHA256`, key exchange
+  X25519MLKEM768 or X25519 (see "Post-quantum key exchange" below),
+  `ecdsa_secp256r1_sha256` signatures.
 - The certificate **must be an ECDSA P-256 certificate** (e.g. a Let's
   Encrypt ECDSA certificate: point `cert_file` at `fullchain.pem` and
   `key_file` at `privkey.pem`). RSA certificates are not supported.
@@ -658,11 +678,11 @@ master at startup.
   the key value are validated, and the key must belong to the first
   (leaf) certificate in `cert_file`; otherwise startup is refused.
 - All cryptography touching secrets — ECDSA signing (nonce and key),
-  AES (bitsliced S-box, no lookup tables) and GHASH — runs in constant
-  time, so signing time does not leak the key. A client key share that
-  yields the all-zero X25519 secret is rejected, as are records that
-  break the TLS 1.3 record rules (size limits, plaintext after
-  ServerHello).
+  AES (bitsliced S-box, no lookup tables), GHASH and ML-KEM
+  encapsulation — runs in constant time, so signing time does not leak
+  the key. A client key share that yields the all-zero X25519 secret is
+  rejected, as are records that break the TLS 1.3 record rules (size
+  limits, plaintext after ServerHello).
 - The master process loads and parses **every** certificate and key
   (the global pair plus each site's own pair) **once at startup** and
   shares them with the httpd child, so key files only need to be
@@ -689,6 +709,83 @@ master at startup.
       -subj "/CN=example.com" \
       -addext "subjectAltName=DNS:example.com"
   ```
+
+### Post-quantum key exchange
+
+corehttpd supports the hybrid key exchange **X25519MLKEM768** (group
+`0x11EC`, from the IETF draft draft-ietf-tls-ecdhe-mlkem). It combines
+X25519 with ML-KEM-768 (FIPS 203), a key-encapsulation mechanism
+designed to resist quantum computers.
+
+- **Which clients use it.** Current Firefox, Chrome, Edge and Safari,
+  OpenSSL 3.5 and later, and Go 1.24 and later send a hybrid key share
+  by default. The server picks the hybrid whenever the client sends
+  one, even if the client also sends a plain X25519 share. Other
+  clients get X25519 exactly as before.
+- **What it protects.** The session keys are derived from *both* the
+  X25519 and the ML-KEM shared secret. Someone who records the traffic
+  today and later has a large quantum computer can break X25519, but
+  not ML-KEM, so the recording stays unreadable. This is the "harvest
+  now, decrypt later" threat.
+- **What it does not protect.** Authentication is still classical: the
+  certificate and the CertificateVerify signature are ECDSA P-256. An
+  attacker with a quantum computer *at the time of the connection*
+  could impersonate the server. Post-quantum certificates are not
+  deployable yet.
+- **No fallback.** Once the server has picked the hybrid group, every
+  failure aborts the handshake with an alert. This covers a hybrid
+  share of the wrong size, an ML-KEM key with an out-of-range
+  coefficient, and an all-zero X25519 result. The server never quietly
+  continues with the client's plain X25519 share, because doing so
+  would hand an attacker a downgrade. A badly framed `key_share`
+  extension is refused (`decode_error`) for the same reason.
+- **Only the server's half runs here.** The client makes a fresh ML-KEM
+  key pair for every connection. The server checks the client's
+  1184-byte public key and encapsulates to it, which takes about 70 µs:
+  a full server-side handshake goes from about 1.6 to 1.7 ms. Its
+  answer, the 1088-byte ciphertext, makes the ServerHello about 1.2 KB
+  instead of 122 bytes. There are no ML-KEM keys to store or
+  configure. Key generation and decapsulation exist in `mlkem.c` only
+  for the tests.
+- **The draft's byte order.** For X25519MLKEM768 the ML-KEM part comes
+  *first*, in the shares and in the shared secret: client share = ML-KEM
+  public key ‖ X25519, server share = ciphertext ‖ X25519, secret =
+  ML-KEM secret ‖ X25519 secret. The draft documents this as an
+  exception to the usual hybrid naming.
+- **No HelloRetryRequest.** As before, a client must send an X25519 or
+  X25519MLKEM768 share in its first ClientHello. Recent Go releases
+  send only X25519MLKEM768 and P-384 shares by default, so they now
+  connect through the hybrid. Before, they were refused.
+
+#### Turning it off
+
+`"tls_mlkem": false` at the top level of the config switches the hybrid
+off. Then the server ignores X25519MLKEM768 shares and uses the client's
+X25519 share, exactly as before the hybrid was added. Reload to apply
+(`pkill -HUP -x corehttpd`). A warning in the error log at every start
+shows that it is off.
+
+> **Warning: with `tls_mlkem` off, some clients stop working.** The
+> server cannot ask a client for a different key share
+> (HelloRetryRequest is not implemented). So every client that sends no
+> plain X25519 share in its first ClientHello fails with
+> `handshake_failure`. Known cases:
+>
+> - Go programs (Go 1.26 and later with default settings, for example
+>   many API clients, monitoring agents and CLI tools). They send only
+>   X25519MLKEM768 and P-384 shares.
+> - Clients configured to use only the hybrid group, such as
+>   `openssl s_client -groups X25519MLKEM768`.
+>
+> Browsers, curl, OpenSSL with default settings and Python also send an
+> X25519 share, so they keep working, without post-quantum protection.
+> Turn the hybrid off only as an emergency measure, for example if a
+> flaw is found in `mlkem.c` or a client misbehaves with it. Turn it
+> back on as soon as possible.
+
+This switch does not weaken the no-fallback rule. The choice comes from
+the configuration, the same for every connection; nothing a client or
+an attacker sends can trigger it.
 
 ## Let's Encrypt (ACME)
 
@@ -968,6 +1065,10 @@ certificates must still be ECDSA P-256 for corehttpd.
   So run several instances on exposed servers.
 - TLS 1.3 only; clients limited to TLS ≤ 1.2 cannot connect.
 - ECDSA P-256 certificates only.
+- Post-quantum protection covers the key exchange only (X25519MLKEM768);
+  authentication is classical ECDSA P-256. No HelloRetryRequest: the
+  client's first ClientHello must carry an X25519 or X25519MLKEM768
+  key share.
 - No TLS session resumption, no HTTP/2.
 - Access-log lines are batched by the master on a ~1 second cycle, so a
   freshly completed request may take up to a second to appear in the
