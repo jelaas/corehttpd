@@ -35,6 +35,7 @@ support for restricting access by IP-adress or IP-network n.n.n.n/n
 index.html supported, but no directory listing.
 
 HTTPS need only support the minimal amount of ciphers etc so that a late version of firefox can connect.
+The key exchange must also support the hybrid post-quantum group X25519MLKEM768 (ML-KEM-768, implemented in-process like the other cryptography) and prefer it over plain X25519 when the client offers it; once chosen, a failure in it must abort the handshake, never fall back to X25519.
 the application may use the cli program "openssl" for reading/importing certficate keys if that is easier than implementing it itself.
 
 a GET request to port 80 always emit a redirect to HTTPS with the same request but with http changed to https.

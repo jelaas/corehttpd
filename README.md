@@ -43,8 +43,10 @@ Features:
 
 Requirements:
 
-- a C11 compiler (the Makefile uses `musl-gcc`)
-- `libjansson` (static), e.g. `libjansson-dev` on Debian/Ubuntu
+- a C11 compiler (on a musl system, `cc`/`gcc`; on Debian/Ubuntu,
+  `musl-gcc` from `musl-tools` — build with `make CC=musl-gcc`)
+- `libjansson` (static), e.g. `libjansson-dev` on Debian/Ubuntu,
+  `jansson-static` on Alpine
 - `corehttpd-acme` additionally needs the `curl` program and **up-to-date
   CA certificates** on the system (curl verifies the ACME server's
   certificate; on old systems the Let's Encrypt roots may be missing —
@@ -70,11 +72,13 @@ comment at the top of `mlkem_test.c` says where to download them.
 They are static PIEs, loaded at a random address (ASLR), built with
 stack protection and full RELRO.
 
-- **musl-gcc:** the wrapper script can't build a static PIE by itself
-  (`-static-pie` quietly gives a dynamic binary), so for it the Makefile
-  links musl's `rcrt1.o` directly.
+- **Native musl** (Alpine, Void, ...): the compiler already targets
+  musl, so `make` links a static PIE with plain `-static-pie`.
+- **Debian/Ubuntu musl-gcc:** the wrapper script can't build a static PIE
+  by itself (`-static-pie` quietly gives a dynamic binary), so for it the
+  Makefile links musl's `rcrt1.o` directly.  Use `make CC=musl-gcc`.
 - **Other compilers**, such as a musl cross-compiler or `make CC=gcc`,
-  get `-static-pie`.
+  also get `-static-pie`.
 - **libjansson** must be position-independent too. If the link complains
   about a relocation "when making a PIE object", rebuild libjansson with
   `-fPIE`. Debian's compiler does this by default.
